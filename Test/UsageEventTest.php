@@ -11,6 +11,7 @@ use CarmeloSantana\PHPAgents\Provider\AbstractProvider;
 use CarmeloSantana\PHPAgents\Provider\RequestLimits;
 use CarmeloSantana\PHPAgents\Provider\Response;
 use CarmeloSantana\PHPAgents\Provider\Stream\Finish as UpFinish;
+use CarmeloSantana\PHPAgents\Provider\Stream\StructuredDelta as UpStructured;
 use CarmeloSantana\PHPAgents\Provider\Stream\TextDelta as UpText;
 use CarmeloSantana\PHPAgents\Provider\Usage as UpUsage;
 use CarmeloSantana\PHPAgents\Provider\UsageReport;
@@ -25,6 +26,7 @@ use Kanboard\Plugin\AiConnector\Stream\Event\Finish;
 use Kanboard\Plugin\AiConnector\Stream\Event\TextDelta;
 use Kanboard\Plugin\AiConnector\Test\Fixture\BlockingProvider;
 use Kanboard\Plugin\AiConnector\Test\Fixture\ReportingProvider;
+use Kanboard\Plugin\AiConnector\Test\Fixture\StructuredReportingProvider;
 use KanboardTests\units\Base;
 use Symfony\Contracts\HttpClient\ResponseInterface;
 
@@ -60,6 +62,7 @@ class UsageEventTest extends Base
         }
         require_once __DIR__ . '/Fixture/ScriptedProvider.php';
         require_once __DIR__ . '/Fixture/ReportingProvider.php';
+        require_once __DIR__ . '/Fixture/StructuredReportingProvider.php';
         require_once __DIR__ . '/Fixture/BlockingProvider.php';
     }
 
@@ -462,7 +465,7 @@ class UsageEventTest extends Base
     {
         $response = $this->createMock(ResponseInterface::class);
         $response->method('getStatusCode')->willReturn(400);
-        $provider = new ReportingProvider([], HttpStatusException::fromResponse($response));
+        $provider = new StructuredReportingProvider([], HttpStatusException::fromResponse($response));
         $provider->structuredAnswer = ['title' => 'Hi'];
         $events = iterator_to_array($this->stream($provider, new AiRequest('t.one', 'k1', [['role' => 'user', 'content' => 'title this']], schema: self::SCHEMA)), false);
 
@@ -501,5 +504,34 @@ class UsageEventTest extends Base
         $this->assertCount(1, $this->events);
         $this->assertSame('t.one', $this->events[0]['feature']);
         $this->assertSame(7, $this->events[0]['input']);
+    }
+
+    public function testAiStreamStructuredStreamEmitsOneEvent(): void
+    {
+        $provider = new StructuredReportingProvider([new UpStructured('{"title":'), new UpStructured('"Hi"}'), new UpFinish(ProviderFinishReason::Stop, 'stop', null, 'x')]);
+        $events = iterator_to_array($this->stream($provider, new AiRequest('t.one', 'k1', [['role' => 'user', 'content' => 'title this']], schema: self::SCHEMA, projectId: 2)), false);
+
+        $this->assertSame(['title' => 'Hi'], end($events)->result);
+        $this->assertSame(['structuredEvents'], array_column($provider->calls, 'method'));
+        $this->assertCount(1, $this->events);
+        $this->assertSame('structured_stream', $this->events[0]['operation']);
+        $this->assertFalse($this->events[0]['failed']);
+        $this->assertTrue($this->events[0]['usage_complete']);
+        $this->assertSame(['t.one', 'T', 2], [$this->events[0]['feature'], $this->events[0]['plugin'], $this->events[0]['project_id']]);
+    }
+
+    public function testAiStreamBlockingStructuredEmitsOneEvent(): void
+    {
+        // An AbstractProvider without StructuredStreaming: one blocking structured() call.
+        $provider = new ReportingProvider();
+        $provider->structuredAnswer = ['title' => 'Hi'];
+        $events = iterator_to_array($this->stream($provider, new AiRequest('t.one', 'k1', [['role' => 'user', 'content' => 'title this']], schema: self::SCHEMA, projectId: 2)), false);
+
+        $this->assertSame(['title' => 'Hi'], end($events)->result);
+        $this->assertSame(['structured'], array_column($provider->calls, 'method'));
+        $this->assertCount(1, $this->events);
+        $this->assertSame('structured', $this->events[0]['operation']);
+        $this->assertFalse($this->events[0]['failed']);
+        $this->assertSame(['t.one', 'T', 2], [$this->events[0]['feature'], $this->events[0]['plugin'], $this->events[0]['project_id']]);
     }
 }

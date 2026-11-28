@@ -2,7 +2,6 @@
 
 namespace Kanboard\Plugin\AiConnector\Test\Fixture;
 
-use CarmeloSantana\PHPAgents\Contract\StructuredStreaming;
 use CarmeloSantana\PHPAgents\Enum\ProviderFinishReason;
 use CarmeloSantana\PHPAgents\Provider\Response;
 use CarmeloSantana\PHPAgents\Provider\Stream\Finish;
@@ -14,9 +13,10 @@ use CarmeloSantana\PHPAgents\Provider\UsageReport;
  * request, through AbstractProvider::reportUsage(). A blocking call reports when it returns
  * (failed when it throws). A stream reports when its Finish arrives (failed when the finish is
  * an error); a stream that throws or is abandoned before its Finish reports once in finally,
- * failed, with whatever usage was scripted.
+ * failed, with whatever usage was scripted. It does not stream structured output (see
+ * StructuredReportingProvider), so AiStream sends it one blocking structured() call.
  */
-class ReportingProvider extends ScriptedProvider implements StructuredStreaming
+class ReportingProvider extends ScriptedProvider
 {
     /** The usage each report carries (null: the provider returned none). */
     public ?Usage $usage;
@@ -58,13 +58,7 @@ class ReportingProvider extends ScriptedProvider implements StructuredStreaming
         return $this->reported('stream', $this->play());
     }
 
-    public function structuredEvents(array $messages, string $schema, array $options = []): iterable
-    {
-        $this->calls[] = ['method' => 'structuredEvents', 'args' => [$messages, $schema, $options], 'limits' => $this->requestLimits()];
-        return $this->reported('structured_stream', $this->play());
-    }
-
-    private function reported(string $operation, \Generator $events): \Generator
+    protected function reported(string $operation, \Generator $events): \Generator
     {
         $reported = false;
         try {
