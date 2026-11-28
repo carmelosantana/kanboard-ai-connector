@@ -511,18 +511,64 @@ class ProviderRegistry extends Base
      * calls the provider's structured(), and normalizes BOTH return shapes
      * (decoded array | Response with JSON ->content) to a decoded PHP array.
      *
+     * Its usage event carries estimated role categories (system, history, user) as its
+     * context, unless the caller's attribution already has a context.
+     *
      * @param array<int, array{role:string, content:string}> $messages
      * @throws \RuntimeException from buildProvider() (no key in message).
      */
     public function structured(array $messages, string $schema, ?string $profileId = null): array
     {
-        $provider = $this->buildProvider($profileId);
+        // Set on this instance for the one build, not on a clone: a subclass's buildProvider()
+        // override runs on the registry the caller holds.
+        $attribution = $this->attribution;
+        if (! array_key_exists('context', $attribution)) {
+            $this->attribution['context'] = $this->roleContext($messages, $profileId);
+        }
+        try {
+            $provider = $this->buildProvider($profileId);
+        } finally {
+            $this->attribution = $attribution;
+        }
         $mapped   = MessageMapper::toPhpAgents($messages);
         $raw      = $provider->structured($mapped, $schema);
         return $this->normalizeStructuredResult($raw);
     }
 
     // ── Private helpers ───────────────────────────────────────────────────────
+
+    /**
+     * Estimated tokens per role category: system messages, the last user message (user) and
+     * every other turn (history); an empty category is left out. Accounting never fails the
+     * call: on any error, no context.
+     *
+     * @param array<int, array{role:string, content:string}> $messages
+     * @return array{system?: int, history?: int, user?: int}
+     */
+    private function roleContext(array $messages, ?string $profileId): array
+    {
+        try {
+            $catalog = new ModelCatalog($this->container);
+            $lastUser = null;
+            foreach ($messages as $i => $m) {
+                if (($m['role'] ?? '') === 'user') {
+                    $lastUser = $i;
+                }
+            }
+            $context = ['system' => 0, 'history' => 0, 'user' => 0];
+            foreach ($messages as $i => $m) {
+                $category = match (true) {
+                    ($m['role'] ?? '') === 'system' => 'system',
+                    $i === $lastUser => 'user',
+                    default => 'history',
+                };
+                $context[$category] += $catalog->countTokens((string) ($m['content'] ?? ''), $profileId);
+            }
+            return array_filter($context);
+        } catch (\Throwable) {
+            return [];
+        }
+    }
 
     /**
      * Normalize php-agents structured() return to a decoded PHP array.

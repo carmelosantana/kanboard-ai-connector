@@ -16,6 +16,7 @@ use CarmeloSantana\PHPAgents\Provider\Stream\TextDelta as UpText;
 use CarmeloSantana\PHPAgents\Provider\Usage as UpUsage;
 use CarmeloSantana\PHPAgents\Provider\UsageReport;
 use Kanboard\Event\GenericEvent;
+use Kanboard\Plugin\AiConnector\Model\ModelCatalog;
 use Kanboard\Plugin\AiConnector\Model\ProviderRegistry;
 use Kanboard\Plugin\AiConnector\Model\UrlGuard;
 use Kanboard\Plugin\AiConnector\Model\UsageEmitter;
@@ -247,7 +248,7 @@ class UsageEventTest extends Base
             'project_id' => 7,
             'task_id' => null,
             'run_id' => null,
-            'context' => [],
+            'context' => ['user' => (new ModelCatalog($this->container))->countTokens('SECRET-PROMPT', null)],
         ], $payload);
         $this->assertStringNotContainsString('SECRET-PROMPT', json_encode($payload));
     }
@@ -396,6 +397,38 @@ class UsageEventTest extends Base
         $provider->chatAnswer = self::answer();
         $this->registry($provider)->withAttribution(['context' => $context])->buildProvider()->chat([]);
         return $this->events[0]['context'];
+    }
+
+    public function testStructuredDerivesRoleCategories(): void
+    {
+        $messages = [
+            ['role' => 'system', 'content' => 'You write short invoice cover notes for the client.'],
+            ['role' => 'user', 'content' => 'First draft please.'],
+            ['role' => 'assistant', 'content' => 'Here is a first draft of the cover note for this month of work.'],
+            ['role' => 'user', 'content' => 'Shorter, and mention the forty two hours spent on the migration project in October.'],
+        ];
+        $provider = new ReportingProvider();
+        $provider->structuredAnswer = ['title' => 'Hi'];
+        $this->registry($provider)->withAttribution(['feature' => 't.one'])->structured($messages, self::SCHEMA);
+
+        $count = fn (string $text): int => (new ModelCatalog($this->container))->countTokens($text, null);
+        $context = $this->events[0]['context'];
+        $this->assertSame(['system', 'history', 'user'], array_keys($context));
+        foreach ($context as $category => $tokens) {
+            $this->assertGreaterThan(0, $tokens, $category);
+        }
+        $this->assertSame($count($messages[0]['content']), $context['system']);
+        $this->assertSame($count($messages[1]['content']) + $count($messages[2]['content']), $context['history'], 'earlier turns only');
+        $this->assertSame($count($messages[3]['content']), $context['user'], 'the last user message only');
+    }
+
+    public function testCallerContextWinsOverTheDerivedOne(): void
+    {
+        $provider = new ReportingProvider();
+        $provider->structuredAnswer = ['title' => 'Hi'];
+        $this->registry($provider)->withAttribution(['context' => ['instructions' => 5]])
+            ->structured([['role' => 'system', 'content' => 'sys'], ['role' => 'user', 'content' => 'hi']], self::SCHEMA);
+        $this->assertSame(['instructions' => 5], $this->events[0]['context']);
     }
 
     public function testThrowingSubscriberDoesNotBreakStructured(): void
