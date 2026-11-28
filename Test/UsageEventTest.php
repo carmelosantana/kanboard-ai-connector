@@ -431,6 +431,47 @@ class UsageEventTest extends Base
         $this->assertSame(['instructions' => 5], $this->events[0]['context']);
     }
 
+    public function testStructuredContextDoesNotLeakIntoTheNextBuild(): void
+    {
+        $provider = new ReportingProvider();
+        $provider->structuredAnswer = ['title' => 'Hi'];
+        $provider->chatAnswer = self::answer();
+        $registry = $this->registry($provider);
+        $registry->structured([['role' => 'system', 'content' => 'sys'], ['role' => 'user', 'content' => 'hello there']], self::SCHEMA);
+        $registry->buildProvider()->chat([]);
+
+        $this->assertNotSame([], $this->events[0]['context']);
+        $this->assertSame([], $this->events[1]['context'], 'the derived context belonged to the structured() call only');
+    }
+
+    public function testAFailedBuildInsideStructuredLeavesNoContext(): void
+    {
+        $provider = new ReportingProvider();
+        $provider->chatAnswer = self::answer();
+        $registry = new class($this->container) extends ProviderRegistry {
+            public bool $fail = true;
+            public function buildProvider(?string $profileId = null): \CarmeloSantana\PHPAgents\Contract\ProviderInterface
+            {
+                if ($this->fail) {
+                    throw new \RuntimeException('no profile');
+                }
+                return parent::buildProvider($profileId);
+            }
+        };
+        $registry->setProviderForTesting($provider);
+        try {
+            $registry->structured([['role' => 'user', 'content' => 'hello there']], self::SCHEMA);
+            $this->fail('the build failure reaches the caller');
+        } catch (\RuntimeException $e) {
+            $this->assertSame('no profile', $e->getMessage());
+        }
+        $registry->fail = false;
+        $registry->buildProvider()->chat([]);
+
+        $this->assertCount(1, $this->events);
+        $this->assertSame([], $this->events[0]['context'], 'no leftover context from the failed call');
+    }
+
     public function testACounterThatThrowsLeavesTheCallAndTheNextOneIntact(): void
     {
         $provider = new ReportingProvider();
