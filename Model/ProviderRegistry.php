@@ -5,6 +5,7 @@ namespace Kanboard\Plugin\AiConnector\Model;
 use Kanboard\Core\Base;
 
 use CarmeloSantana\PHPAgents\Contract\ProviderInterface;
+use CarmeloSantana\PHPAgents\Contract\UsageReporting;
 use Kanboard\Plugin\AiConnector\Stream\Internal\MessageMapper;
 use Kanboard\Plugin\AiConnector\Stream\Internal\StructuredDecoder;
 use CarmeloSantana\PHPAgents\Provider\AnthropicProvider;
@@ -99,6 +100,9 @@ class ProviderRegistry extends Base
     /** Hook every consumer appends its AI features to: fn () => [['id','label','plugin'], …]. */
     public const FEATURES_HOOK = 'aiconnector:features';
     public const FEATURE_ID_PATTERN = '/^[a-z0-9][a-z0-9._-]{0,63}\z/';
+
+    /** Dispatched once per physical provider request with numeric metadata and attribution (UsageEmitter). */
+    public const USAGE_EVENT = 'aiconnector.usage';
 
     // ── Profile reads ─────────────────────────────────────────────────────────
 
@@ -415,19 +419,56 @@ class ProviderRegistry extends Base
         $this->injectedProvider = $provider;
     }
 
+    /** Attribution for usage events from providers this registry builds (see withAttribution()). */
+    private array $attribution = [];
+
     /**
-     * Build a configured php-agents provider for $profileId (null → the default).
+     * A copy of this registry whose providers report usage with $attribution; this instance is
+     * unchanged. All keys are optional: feature (the routing feature id), plugin (used only when
+     * the feature is not registered), user_id (default: the session user), project_id, task_id,
+     * run_id, and context (category => estimated tokens, sent on the first request only).
+     *
+     * Additive on purpose: buildProvider() and structured() keep their 1.6.0 signatures, so a
+     * subclass that overrides them still loads, and its override is kept by the clone. Consumers
+     * that must run on older AiConnector check method_exists($registry, 'withAttribution').
+     */
+    public function withAttribution(array $attribution): static
+    {
+        $clone = clone $this;
+        $clone->attribution = $attribution;
+        return $clone;
+    }
+
+    /** The UsageEmitter for requests to $profileId (null → the default) with $attribution. */
+    public function usageEmitter(?string $profileId, array $attribution): UsageEmitter
+    {
+        $id = $profileId ?? $this->getDefaultProfileId();
+        $profile = $id !== '' ? $this->findProfile($id) : null;
+        $type = $profile['provider'] ?? '';
+        $origin = in_array($type, self::BASE_URL_PROVIDERS, true) ? self::origin($this->effectiveBaseUrl($type, $profile['base_url'])) : '';
+        return new UsageEmitter($this->container, $id, $type, $origin, $attribution);
+    }
+
+    /**
+     * Build a configured php-agents provider for $profileId (null → the default). A provider
+     * that implements UsageReporting (every php-agents provider, and an injected one that does)
+     * comes back with a UsageEmitter attached, so each request it makes dispatches USAGE_EVENT
+     * with this registry's attribution.
      *
      * @throws \RuntimeException on missing/unknown profile or unsupported provider
      *         type. The message NEVER contains an API key.
      */
     public function buildProvider(?string $profileId = null): ProviderInterface
     {
-        if ($this->injectedProvider !== null) {
-            return $this->injectedProvider;
-        }
+        $provider = $this->injectedProvider ?? $this->buildConfigured($profileId ?? $this->getDefaultProfileId());
+        return $provider instanceof UsageReporting
+            ? $provider->withUsageListener($this->usageEmitter($profileId, $this->attribution))
+            : $provider;
+    }
 
-        $id = $profileId ?? $this->getDefaultProfileId();
+    /** The php-agents provider for profile $id, with no usage listener. */
+    private function buildConfigured(string $id): ProviderInterface
+    {
         if ($id === '') {
             throw new \RuntimeException('[AiConnector] No AI provider profile is configured. Add one in Settings → AI Connector.');
         }
@@ -518,16 +559,22 @@ class ProviderRegistry extends Base
         if (! in_array($provider, self::BASE_URL_PROVIDERS, true)) {
             return $provider;
         }
-        $url = $baseUrl !== '' ? $baseUrl : (self::DEFAULT_BASE_URLS[$provider] ?? '');
+        $origin = self::origin($baseUrl !== '' ? $baseUrl : (self::DEFAULT_BASE_URLS[$provider] ?? ''));
+        return $origin === '' ? $provider : $provider . '|' . $origin;
+    }
+
+    /** The lowercased scheme://host[:port] of $url, or '' when it has no host. */
+    public static function origin(string $url): string
+    {
         $parts = $url !== '' ? parse_url($url) : false;
         if (! is_array($parts) || ($parts['host'] ?? '') === '') {
-            return $provider;
+            return '';
         }
         $origin = strtolower(($parts['scheme'] ?? '') . '://' . $parts['host']);
         if (isset($parts['port'])) {
             $origin .= ':' . (int) $parts['port'];
         }
-        return $provider . '|' . $origin;
+        return $origin;
     }
 
     /**

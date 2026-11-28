@@ -5,6 +5,7 @@ namespace Kanboard\Plugin\AiConnector\Stream;
 use Kanboard\Core\Base;
 use Kanboard\Plugin\AiConnector\Model\AiQuota;
 use Kanboard\Plugin\AiConnector\Model\ProviderRegistry;
+use Kanboard\Plugin\AiConnector\Model\UsageEmitter;
 use CarmeloSantana\PHPAgents\Contract\StructuredStreaming;
 use CarmeloSantana\PHPAgents\Provider\AbstractProvider;
 use CarmeloSantana\PHPAgents\Provider\RequestLimits;
@@ -90,11 +91,11 @@ class AiStream extends Base
             yield $admitted;
             return;
         }
-        [$provider, $model, $quota, $attemptId, $deadline] = $admitted;
+        [$provider, $model, $quota, $attemptId, $deadline, $emitter] = $admitted;
 
         $closed = false;
         try {
-            foreach ($this->stream($provider, $request, $model, $userId, $deadline) as $event) {
+            foreach ($this->stream($provider, $request, $model, $userId, $deadline, $emitter) as $event) {
                 if ($event instanceof Terminal) {
                     // Closed before the host sees the terminal: a host that keeps the generator
                     // after it holds no concurrency slot.
@@ -115,7 +116,7 @@ class AiStream extends Base
      * The guard rails, in order, up to a confirmed reservation: a Refused, or what the stream
      * needs. Anything here may throw; run() turns that into Refused(unavailable).
      *
-     * @return Refused|array{0: object, 1: string, 2: AiQuota, 3: int, 4: float}
+     * @return Refused|array{0: object, 1: string, 2: AiQuota, 3: int, 4: float, 5: UsageEmitter}
      */
     private function admit(AiRequest $request, int $userId): Refused|array
     {
@@ -138,10 +139,17 @@ class AiStream extends Base
         }
 
         try {
+            // Attributed here, so every AiStream host reports usage for its feature with no change.
+            // The blocking path replaces the provider's listener with its recorder, so it gets
+            // the emitter too.
+            $attribution = ['feature' => $feature, 'project_id' => $request->projectId, 'user_id' => $userId];
+            $registry = $registry->withAttribution($attribution);
             $provider = $registry->buildProvider($profileId);
         } catch (\Throwable $e) {
             return $this->refuse('setup_failed', $userId, $feature, self::shortClass($e));
         }
+        // A profile-store failure here is an outage (unavailable), not a setup failure.
+        $emitter = $registry->usageEmitter($profileId, $attribution);
 
         if ($request->cancel?->isCancelled()) {
             return $this->refuse('cancelled', $userId, $feature);
@@ -164,7 +172,7 @@ class AiStream extends Base
             // AiQuota already logged its refusal: one line per refusal.
             return $this->refuse($reservation->outcome, $userId, $feature, null, $reservation->message, log: false);
         }
-        return [$provider, $model, $quota, (int) $reservation->attemptId, $deadline];
+        return [$provider, $model, $quota, (int) $reservation->attemptId, $deadline, $emitter];
     }
 
     /** Ends the attempt; a failure to record that is logged and never replaces the outcome. */
@@ -193,7 +201,7 @@ class AiStream extends Base
      *
      * @return \Generator<int, object>
      */
-    private function stream(object $provider, AiRequest $request, string $model, int $userId, float $deadline): \Generator
+    private function stream(object $provider, AiRequest $request, string $model, int $userId, float $deadline, UsageEmitter $emitter): \Generator
     {
         $started = ($this->clock)();
         $messages = MessageMapper::toPhpAgents($request->messages);
@@ -203,6 +211,7 @@ class AiStream extends Base
             onFinishError: fn (string $detail) => $this->logFailure('provider_error', $userId, $request->feature, $detail),
             onDroppedTool: fn (int $index) => $this->logDroppedTool($userId, $request->feature, $index),
             prepare: fn (object $provider, bool $structured): object => $this->blockingProvider($provider, $structured, $deadline, $request, $userId),
+            forward: $emitter,
         );
 
         // A schema request streams when the provider streams structured output (php-agents 0.21);

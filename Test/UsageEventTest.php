@@ -1,0 +1,472 @@
+<?php
+
+require_once 'tests/units/Base.php';
+if (file_exists(dirname(__DIR__) . '/vendor/autoload.php')) {
+    require_once dirname(__DIR__) . '/vendor/autoload.php';
+}
+
+use CarmeloSantana\PHPAgents\Enum\ProviderFinishReason;
+use CarmeloSantana\PHPAgents\Exception\HttpStatusException;
+use CarmeloSantana\PHPAgents\Provider\AbstractProvider;
+use CarmeloSantana\PHPAgents\Provider\RequestLimits;
+use CarmeloSantana\PHPAgents\Provider\Response;
+use CarmeloSantana\PHPAgents\Provider\Stream\Finish as UpFinish;
+use CarmeloSantana\PHPAgents\Provider\Stream\TextDelta as UpText;
+use CarmeloSantana\PHPAgents\Provider\Usage as UpUsage;
+use CarmeloSantana\PHPAgents\Provider\UsageReport;
+use Kanboard\Event\GenericEvent;
+use Kanboard\Plugin\AiConnector\Model\ProviderRegistry;
+use Kanboard\Plugin\AiConnector\Model\UrlGuard;
+use Kanboard\Plugin\AiConnector\Model\UsageEmitter;
+use Kanboard\Plugin\AiConnector\Stream\AiCancellation;
+use Kanboard\Plugin\AiConnector\Stream\AiRequest;
+use Kanboard\Plugin\AiConnector\Stream\AiStream;
+use Kanboard\Plugin\AiConnector\Stream\Event\Finish;
+use Kanboard\Plugin\AiConnector\Stream\Event\TextDelta;
+use Kanboard\Plugin\AiConnector\Test\Fixture\BlockingProvider;
+use Kanboard\Plugin\AiConnector\Test\Fixture\ReportingProvider;
+use KanboardTests\units\Base;
+use Symfony\Contracts\HttpClient\ResponseInterface;
+
+/**
+ * The aiconnector.usage seam: every provider AiConnector builds reports each physical request
+ * as one Kanboard event with numeric metadata and attribution only (Purser spec, decisions 5-7).
+ */
+class UsageEventTest extends Base
+{
+    private const PAYLOAD_KEYS = [
+        'profile_id', 'provider_type', 'base_url', 'requested_model', 'model', 'operation', 'feature',
+        'request_id', 'response_id', 'duration_ms', 'failed', 'input', 'cache_read', 'cache_write',
+        'output', 'reasoning', 'usage_complete', 'plugin', 'user_id', 'project_id', 'task_id', 'run_id', 'context',
+    ];
+
+    private const SCHEMA = '{"type":"object","properties":{"title":{"type":"string"}}}';
+
+    /** @var list<array<string, mixed>> */
+    public array $events = [];
+
+    /** @var list<string> */
+    public array $logged = [];
+
+    public float $now = 0.0;
+    private int $ana;
+
+    public static function setUpBeforeClass(): void
+    {
+        parent::setUpBeforeClass();
+        $autoload = dirname(__DIR__) . '/vendor/autoload.php';
+        if (file_exists($autoload)) {
+            require_once $autoload;
+        }
+        require_once __DIR__ . '/Fixture/ScriptedProvider.php';
+        require_once __DIR__ . '/Fixture/ReportingProvider.php';
+        require_once __DIR__ . '/Fixture/BlockingProvider.php';
+    }
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        foreach (['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'XAI_API_KEY', 'GEMINI_API_KEY', 'MISTRAL_API_KEY'] as $v) {
+            putenv($v . '=');
+        }
+        $driver = ['sqlite' => 'Sqlite', 'mysql' => 'Mysql', 'postgres' => 'Postgres'][DB_DRIVER];
+        require_once __DIR__ . "/../Schema/$driver.php";
+        $pdo = $this->container['db']->getConnection();
+        \Kanboard\Plugin\AiConnector\Schema\version_1($pdo);
+        \Kanboard\Plugin\AiConnector\Schema\version_2($pdo);
+        \Kanboard\Plugin\AiConnector\Schema\version_3($pdo);
+
+        $test = $this;
+        $this->container['logger'] = new class($test) extends \Psr\Log\AbstractLogger {
+            public function __construct(private $test) {}
+            public function log($level, $message, array $context = []): void
+            {
+                $this->test->logged[] = (string) $message;
+            }
+        };
+
+        UrlGuard::setResolverForTesting(fn (string $host): array => match ($host) {
+            'api.openai.com' => ['162.159.140.245'],
+            'gw.example.com', 'ollama-secret-host.example' => ['93.184.216.34'],
+            default => [],
+        });
+
+        $this->ana = (int) $this->container['userModel']->create(['username' => 'ana']);
+        $_SESSION['user'] = ['id' => $this->ana, 'username' => 'ana'];
+
+        $this->setting(ProviderRegistry::PROFILES_KEY, json_encode([
+            ['id' => 'A', 'label' => 'A', 'provider' => 'ollama', 'model' => 'model-a', 'base_url' => 'http://ollama-secret-host.example:11434/v1', 'available' => true],
+        ]));
+        $this->setting(ProviderRegistry::DEFAULT_KEY, 'A');
+        $this->container['hook']->on(ProviderRegistry::FEATURES_HOOK, fn () => [
+            ['id' => 't.one', 'label' => 'One', 'plugin' => 'T'],
+            ['id' => 'timeinvoice.cover_note', 'label' => 'Cover note', 'plugin' => 'TimeInvoice'],
+        ]);
+
+        $this->container['dispatcher']->addListener(ProviderRegistry::USAGE_EVENT, function (GenericEvent $event): void {
+            $this->events[] = $event->getAll();
+        });
+    }
+
+    protected function tearDown(): void
+    {
+        UrlGuard::setResolverForTesting(null);
+        parent::tearDown();
+    }
+
+    private function setting(string $option, string $value): void
+    {
+        $db = $this->container['db'];
+        $db->table('settings')->eq('option', $option)->remove();
+        $db->table('settings')->insert(['option' => $option, 'value' => $value]);
+        $this->container['memoryCache']->flush();
+    }
+
+    private function registry(?object $provider = null): ProviderRegistry
+    {
+        $registry = new ProviderRegistry($this->container);
+        if ($provider !== null) {
+            $registry->setProviderForTesting($provider);
+        }
+        return $registry;
+    }
+
+    private static function listener(object $provider): mixed
+    {
+        return (new \ReflectionProperty(AbstractProvider::class, 'usageListener'))->getValue($provider);
+    }
+
+    private static function answer(): Response
+    {
+        return new Response('ok', ProviderFinishReason::Stop);
+    }
+
+    private static function report(string $operation = 'chat'): UsageReport
+    {
+        return new UsageReport($operation, 'Test', 'm', 'm', new UpUsage(1, 2, 3), null, null, ProviderFinishReason::Stop, 1, false);
+    }
+
+    private function cancellation(): object
+    {
+        return new class implements AiCancellation {
+            public bool $cancelled = false;
+            public function isCancelled(): bool
+            {
+                return $this->cancelled;
+            }
+        };
+    }
+
+    private function stream(ReportingProvider $provider, AiRequest $request): \Generator
+    {
+        $stream = new AiStream($this->container, null, fn (): float => $this->now);
+        $stream->setRegistryForTesting($this->registry($provider));
+        return $stream->events($request);
+    }
+
+    public function testUsageEventName(): void
+    {
+        $this->assertSame('aiconnector.usage', ProviderRegistry::USAGE_EVENT);
+    }
+
+    public function testBuildProviderAttachesTheEmitterForAllSevenTypes(): void
+    {
+        $cases = [
+            ['anthropic', '', ''],
+            ['openai', 'https://gw.example.com/v1/', 'https://gw.example.com'],
+            ['openai_responses', '', 'https://api.openai.com'],
+            ['grok', '', ''],
+            ['gemini', '', ''],
+            ['mistral', '', ''],
+            ['ollama', 'http://ollama-secret-host.example:11434/v1', 'http://ollama-secret-host.example:11434'],
+        ];
+        $this->assertSame(array_keys(ProviderRegistry::PROVIDERS), array_column($cases, 0), 'every supported type is covered');
+
+        foreach ($cases as [$type, $baseUrl, $origin]) {
+            $this->setting(ProviderRegistry::PROFILES_KEY, json_encode([
+                ['id' => 'p-' . $type, 'label' => 'P', 'provider' => $type, 'model' => 'm', 'base_url' => $baseUrl],
+            ]));
+            $this->setting(ProviderRegistry::KEY_PREFIX . 'p-' . $type, 'k');
+
+            $listener = self::listener($this->registry()->buildProvider('p-' . $type));
+            $this->assertInstanceOf(UsageEmitter::class, $listener, $type);
+
+            $this->events = [];
+            $listener->onUsage(self::report());
+            $this->assertCount(1, $this->events, $type);
+            $this->assertSame('p-' . $type, $this->events[0]['profile_id'], $type);
+            $this->assertSame($type, $this->events[0]['provider_type'], $type);
+            $this->assertSame($origin, $this->events[0]['base_url'], $type . ': the origin only, never the path');
+        }
+    }
+
+    public function testAnInjectedProviderEmitsOncePerReport(): void
+    {
+        $provider = new ReportingProvider();
+        $provider->chatAnswer = self::answer();
+        $this->registry($provider)->buildProvider()->chat([]);
+        $this->assertCount(1, $this->events);
+        $this->assertSame('chat', $this->events[0]['operation']);
+    }
+
+    public function testPayloadCarriesAttributionAndNoContent(): void
+    {
+        $provider = new ReportingProvider();
+        $provider->structuredAnswer = ['title' => 'Hi'];
+        $result = $this->registry($provider)
+            ->withAttribution(['feature' => 'timeinvoice.cover_note', 'project_id' => 7])
+            ->structured([['role' => 'user', 'content' => 'SECRET-PROMPT']], self::SCHEMA);
+
+        $this->assertSame(['title' => 'Hi'], $result);
+        $this->assertCount(1, $this->events);
+        $payload = $this->events[0];
+        $this->assertSame(self::PAYLOAD_KEYS, array_keys($payload));
+        $this->assertSame([
+            'profile_id' => 'A',
+            'provider_type' => 'ollama',
+            'base_url' => 'http://ollama-secret-host.example:11434',
+            'requested_model' => 'reporting-model',
+            'model' => 'reporting-model-2026-01-01',
+            'operation' => 'structured',
+            'feature' => 'timeinvoice.cover_note',
+            'request_id' => 'req_1',
+            'response_id' => 'resp_1',
+            'duration_ms' => 12,
+            'failed' => false,
+            'input' => 11,
+            'cache_read' => 5,
+            'cache_write' => null,
+            'output' => 22,
+            'reasoning' => 0,
+            'usage_complete' => true,
+            'plugin' => 'TimeInvoice',
+            'user_id' => $this->ana,
+            'project_id' => 7,
+            'task_id' => null,
+            'run_id' => null,
+            'context' => [],
+        ], $payload);
+        $this->assertStringNotContainsString('SECRET-PROMPT', json_encode($payload));
+    }
+
+    public function testSignaturesAreUnchangedFrom160(): void
+    {
+        $this->assertSame(['profileId'], array_map(fn ($p) => $p->getName(), (new \ReflectionMethod(ProviderRegistry::class, 'buildProvider'))->getParameters()));
+        $this->assertSame(['messages', 'schema', 'profileId'], array_map(fn ($p) => $p->getName(), (new \ReflectionMethod(ProviderRegistry::class, 'structured'))->getParameters()));
+    }
+
+    public function testAnOldSignatureOverrideStillLoadsAndIsCalledThroughWithAttribution(): void
+    {
+        // As Diorama's SceneChatController and the TimeReport/SubtaskGenerator doubles override it.
+        $provider = new ReportingProvider();
+        $provider->structuredAnswer = ['title' => 'Hi'];
+        $registry = new class($this->container, $provider) extends ProviderRegistry {
+            public int $built = 0;
+            public function __construct($container, private ReportingProvider $fake)
+            {
+                parent::__construct($container);
+            }
+            public function buildProvider(?string $profileId = null): \CarmeloSantana\PHPAgents\Contract\ProviderInterface
+            {
+                $this->built++;
+                $this->setProviderForTesting($this->fake);
+                return parent::buildProvider($profileId);
+            }
+        };
+
+        $attributed = $registry->withAttribution(['feature' => 't.one']);
+        $this->assertSame(get_class($registry), get_class($attributed), 'the clone keeps the override');
+        $this->assertSame(['title' => 'Hi'], $attributed->structured([['role' => 'user', 'content' => 'hi']], self::SCHEMA));
+        $this->assertSame(1, $attributed->built);
+        $this->assertCount(1, $this->events);
+        $this->assertSame('t.one', $this->events[0]['feature']);
+        $this->assertSame('T', $this->events[0]['plugin']);
+    }
+
+    public function testWithAttributionLeavesTheOriginalUnattributed(): void
+    {
+        $provider = new ReportingProvider();
+        $provider->chatAnswer = self::answer();
+        $registry = $this->registry($provider);
+        $attributed = $registry->withAttribution(['feature' => 't.one', 'project_id' => 4]);
+
+        $this->assertNotSame($registry, $attributed);
+        $registry->buildProvider()->chat([]);
+        $attributed->buildProvider()->chat([]);
+        $this->assertSame([null, 't.one'], array_column($this->events, 'feature'));
+        $this->assertSame(['unattributed', 'T'], array_column($this->events, 'plugin'));
+        $this->assertSame([null, 4], array_column($this->events, 'project_id'));
+    }
+
+    public function testNoUsageIsIncompleteWithNullTokens(): void
+    {
+        $provider = new ReportingProvider();
+        $provider->usage = null;
+        $provider->chatAnswer = self::answer();
+        $this->registry($provider)->buildProvider()->chat([]);
+        $payload = $this->events[0];
+        $this->assertFalse($payload['usage_complete']);
+        $this->assertNull($payload['input']);
+        $this->assertNull($payload['output']);
+        $this->assertNull($payload['cache_read']);
+    }
+
+    public function testPluginComesFromTheFeatureRegistration(): void
+    {
+        $provider = new ReportingProvider();
+        $provider->chatAnswer = self::answer();
+        $this->registry($provider)->withAttribution(['feature' => 'timeinvoice.cover_note', 'plugin' => 'Kensho'])->buildProvider()->chat([]);
+        $this->registry($provider)->withAttribution(['feature' => 'not.registered', 'plugin' => 'Kensho'])->buildProvider()->chat([]);
+
+        $this->assertSame('TimeInvoice', $this->events[0]['plugin'], 'the registration wins over the caller');
+        $this->assertSame('Kensho', $this->events[1]['plugin'], 'the caller\'s plugin when the feature is not registered');
+        $this->assertSame('not.registered', $this->events[1]['feature']);
+    }
+
+    public function testMissingFeatureAndPluginIsUnattributed(): void
+    {
+        $provider = new ReportingProvider();
+        $provider->chatAnswer = self::answer();
+        $this->registry($provider)->buildProvider()->chat([]);
+        $this->registry($provider)->withAttribution(['feature' => 'Not A Feature!', 'project_id' => 'seven', 'task_id' => '12', 'run_id' => 3])->buildProvider()->chat([]);
+
+        $this->assertNull($this->events[0]['feature']);
+        $this->assertSame('unattributed', $this->events[0]['plugin']);
+        $this->assertSame($this->ana, $this->events[0]['user_id'], 'the session user by default');
+        $this->assertNull($this->events[1]['feature'], 'a malformed feature id is dropped');
+        $this->assertSame('unattributed', $this->events[1]['plugin']);
+        $this->assertNull($this->events[1]['project_id']);
+        $this->assertSame(12, $this->events[1]['task_id']);
+        $this->assertSame(3, $this->events[1]['run_id']);
+    }
+
+    public function testNoSessionUserIsNull(): void
+    {
+        unset($_SESSION['user']);
+        $provider = new ReportingProvider();
+        $provider->chatAnswer = self::answer();
+        $this->registry($provider)->buildProvider()->chat([]);
+        $this->assertNull($this->events[0]['user_id']);
+    }
+
+    public function testContextGoesOnTheFirstReportOnly(): void
+    {
+        $provider = new ReportingProvider();
+        $provider->chatAnswer = self::answer();
+        $built = $this->registry($provider)->withAttribution(['context' => ['instructions' => 120, 'message' => 8]])->buildProvider();
+        $built->chat([]);
+        $built->withRequestLimits(new RequestLimits())->chat([]);
+
+        $this->assertCount(2, $this->events);
+        $this->assertSame(['instructions' => 120, 'message' => 8], $this->events[0]['context']);
+        $this->assertSame([], $this->events[1]['context']);
+    }
+
+    public function testThrowingSubscriberDoesNotBreakStructured(): void
+    {
+        // BlockingProvider calls the listener directly (no AbstractProvider safety net), so this
+        // pins UsageEmitter's own catch.
+        $provider = new BlockingProvider(structured: ['title' => 'Hi']);
+        $provider->report = self::report('structured');
+        $this->container['dispatcher']->addListener(ProviderRegistry::USAGE_EVENT, function (): void {
+            throw new \RuntimeException('database is down: SECRET-DETAIL');
+        });
+
+        $result = $this->registry($provider)->structured([['role' => 'user', 'content' => 'hi']], self::SCHEMA);
+
+        $this->assertSame(['title' => 'Hi'], $result);
+        $this->assertSame([true], array_column($provider->calls, 'listener'));
+        $lines = array_values(array_filter($this->logged, fn ($l) => str_contains($l, 'usage')));
+        $this->assertCount(1, $lines);
+        $this->assertStringContainsString('RuntimeException', $lines[0]);
+        $this->assertStringNotContainsString('SECRET-DETAIL', implode("\n", $this->logged));
+    }
+
+    public function testRequestLimitsSurvive(): void
+    {
+        $built = $this->registry()->withAttribution(['feature' => 't.one'])->buildProvider('A');
+        $this->assertInstanceOf(AbstractProvider::class, $built, 'AgentChat\'s instanceof path');
+        $this->assertInstanceOf(UsageEmitter::class, self::listener($built->withRequestLimits(new RequestLimits())));
+    }
+
+    public function testAiStreamAttributesItsRequest(): void
+    {
+        $provider = new ReportingProvider([new UpText('hi'), new UpFinish(ProviderFinishReason::Stop, 'stop', new UpUsage(1, 2, 3), 'x')]);
+        $events = iterator_to_array($this->stream($provider, new AiRequest('t.one', 'k1', [['role' => 'user', 'content' => 'hello']], projectId: 5)), false);
+
+        $this->assertInstanceOf(Finish::class, end($events));
+        $this->assertCount(1, $this->events);
+        $payload = $this->events[0];
+        $this->assertSame('stream', $payload['operation']);
+        $this->assertSame('t.one', $payload['feature']);
+        $this->assertSame('T', $payload['plugin']);
+        $this->assertSame(5, $payload['project_id']);
+        $this->assertSame($this->ana, $payload['user_id']);
+        $this->assertFalse($payload['failed']);
+    }
+
+    public function testAiStreamCancelEmitsOneFailedEvent(): void
+    {
+        $cancel = $this->cancellation();
+        $provider = new ReportingProvider([new UpText('a'), new UpText('b'), new UpFinish(ProviderFinishReason::Stop, 'stop', null, 'x')]);
+        $events = [];
+        foreach ($this->stream($provider, new AiRequest('t.one', 'k1', [['role' => 'user', 'content' => 'hello']], cancel: $cancel)) as $event) {
+            $events[] = $event;
+            if ($event instanceof TextDelta) {
+                $cancel->cancelled = true;
+            }
+        }
+
+        $this->assertSame('cancelled', end($events)->reason);
+        $this->assertSame('abandoned', $provider->ended);
+        $this->assertCount(1, $this->events);
+        $this->assertSame('stream', $this->events[0]['operation']);
+        $this->assertTrue($this->events[0]['failed']);
+        $this->assertFalse($this->events[0]['usage_complete']);
+    }
+
+    public function testAiStreamStructuredFallbackEmitsTwoEvents(): void
+    {
+        $response = $this->createMock(ResponseInterface::class);
+        $response->method('getStatusCode')->willReturn(400);
+        $provider = new ReportingProvider([], HttpStatusException::fromResponse($response));
+        $provider->structuredAnswer = ['title' => 'Hi'];
+        $events = iterator_to_array($this->stream($provider, new AiRequest('t.one', 'k1', [['role' => 'user', 'content' => 'title this']], schema: self::SCHEMA)), false);
+
+        $this->assertSame(['title' => 'Hi'], end($events)->result);
+        $this->assertSame(['structuredEvents', 'structured'], array_column($provider->calls, 'method'));
+        $this->assertSame(['structured_stream', 'structured'], array_column($this->events, 'operation'));
+        $this->assertSame([true, false], array_column($this->events, 'failed'), 'two physical requests, two events, never merged');
+    }
+
+    public function testAiStreamTextFallbackEmitsTwoEvents(): void
+    {
+        $response = $this->createMock(ResponseInterface::class);
+        $response->method('getStatusCode')->willReturn(400);
+        $provider = new ReportingProvider([], HttpStatusException::fromResponse($response));
+        $provider->chatAnswer = self::answer();
+        $events = iterator_to_array($this->stream($provider, new AiRequest('t.one', 'k1', [['role' => 'user', 'content' => 'hello']], projectId: 3)), false);
+
+        $this->assertSame('stop', end($events)->reason);
+        $this->assertSame(['streamEvents', 'chat'], array_column($provider->calls, 'method'));
+        $this->assertSame(['stream', 'chat'], array_column($this->events, 'operation'));
+        $this->assertSame([true, false], array_column($this->events, 'failed'));
+        $this->assertSame([3, 3], array_column($this->events, 'project_id'), 'the blocking call is attributed too');
+    }
+
+    public function testAiStreamBlockingProviderEmitsAndStillReadsUsage(): void
+    {
+        // Not an AbstractProvider: AiStream takes one blocking chat(), whose recorder and the
+        // emitter both receive the report.
+        $provider = new BlockingProvider(chat: new Response('hi', ProviderFinishReason::Stop));
+        $provider->report = new UsageReport('chat', 'Blocking', 'm', 'm', new UpUsage(7, 8, 15), null, null, ProviderFinishReason::Stop, 1, false);
+        $stream = new AiStream($this->container, null, fn (): float => $this->now);
+        $stream->setRegistryForTesting($this->registry($provider));
+        $events = iterator_to_array($stream->events(new AiRequest('t.one', 'k1', [['role' => 'user', 'content' => 'hello']])), false);
+
+        $this->assertSame(7, end($events)->usage->promptTokens, 'the recorder still reads the report');
+        $this->assertCount(1, $this->events);
+        $this->assertSame('t.one', $this->events[0]['feature']);
+        $this->assertSame(7, $this->events[0]['input']);
+    }
+}

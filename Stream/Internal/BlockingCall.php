@@ -6,6 +6,7 @@ use CarmeloSantana\PHPAgents\Contract\ProviderInterface;
 use CarmeloSantana\PHPAgents\Contract\UsageListener;
 use CarmeloSantana\PHPAgents\Contract\UsageReporting;
 use CarmeloSantana\PHPAgents\Enum\ProviderFinishReason;
+use CarmeloSantana\PHPAgents\Provider\CompositeUsageListener;
 use CarmeloSantana\PHPAgents\Provider\Response;
 use CarmeloSantana\PHPAgents\Provider\Usage as UpstreamUsage;
 use CarmeloSantana\PHPAgents\Provider\UsageReport;
@@ -28,7 +29,8 @@ use Kanboard\Plugin\AiConnector\Stream\Event\ToolCallStart;
  * (the deadline has passed), in which case there is no call.
  *
  * Usage comes from a php-agents UsageListener attached for the one call when the provider
- * reports usage, else from the Response.
+ * reports usage, else from the Response. Attaching it replaces the provider's own listener, so
+ * $forward (AiConnector's UsageEmitter) is attached alongside it and still sees the report.
  */
 final class BlockingCall
 {
@@ -50,6 +52,7 @@ final class BlockingCall
         ?\Closure $onFinishError = null,
         ?\Closure $onDroppedTool = null,
         ?\Closure $prepare = null,
+        private ?UsageListener $forward = null,
     ) {
         $this->onException = $onException ?? fn (\Throwable $e): Error => EventMapper::exception($e);
         $this->onFinishError = $onFinishError ?? static function (string $detail): void {};
@@ -88,7 +91,7 @@ final class BlockingCall
         }
         $usage = self::recorder();
         try {
-            $response = self::withListener($provider, $usage)->chat($messages, [], []);
+            $response = $this->withListener($provider, $usage)->chat($messages, [], []);
         } catch (\Throwable $e) {
             yield ($this->onException)($e);
             return;
@@ -156,7 +159,7 @@ final class BlockingCall
         }
         $usage = self::recorder();
         try {
-            $raw = self::withListener($provider, $usage)->structured($messages, $schema, []);
+            $raw = $this->withListener($provider, $usage)->structured($messages, $schema, []);
         } catch (\Throwable $e) {
             yield ($this->onException)($e);
             return;
@@ -216,8 +219,11 @@ final class BlockingCall
         };
     }
 
-    private static function withListener(ProviderInterface $provider, UsageListener $listener): ProviderInterface
+    private function withListener(ProviderInterface $provider, UsageListener $listener): ProviderInterface
     {
+        if ($this->forward !== null) {
+            $listener = new CompositeUsageListener($this->forward, $listener);
+        }
         return $provider instanceof UsageReporting ? $provider->withUsageListener($listener) : $provider;
     }
 
