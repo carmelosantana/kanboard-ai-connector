@@ -24,6 +24,10 @@ final class UsageEmitter implements UsageListener
 
     private const UNATTRIBUTED = 'unattributed';
 
+    /** Context category names (instructions, sources_cap, …) and how many a report may carry. */
+    private const CONTEXT_KEY_PATTERN = '/^[a-z][a-z0-9_]{0,31}\z/';
+    private const CONTEXT_MAX = 16;
+
     /** The attribution part of the payload, resolved on the first report. */
     private ?array $resolved = null;
 
@@ -114,7 +118,9 @@ final class UsageEmitter implements UsageListener
     }
 
     /**
-     * Category => estimated tokens; entries that are not a string key and a non-negative int are dropped.
+     * Category => estimated tokens: the first CONTEXT_MAX entries whose key is a short category
+     * name (CONTEXT_KEY_PATTERN) and whose value is a non-negative int. Anything else is dropped,
+     * so message text can never become a key.
      *
      * @return array<string, int>
      */
@@ -123,6 +129,15 @@ final class UsageEmitter implements UsageListener
         if (! is_array($context)) {
             return [];
         }
-        return array_filter($context, fn ($tokens, $category) => is_string($category) && is_int($tokens) && $tokens >= 0, ARRAY_FILTER_USE_BOTH);
+        $out = [];
+        foreach ($context as $category => $tokens) {
+            if (count($out) === self::CONTEXT_MAX) {
+                break;
+            }
+            if (is_string($category) && preg_match(self::CONTEXT_KEY_PATTERN, $category) === 1 && is_int($tokens) && $tokens >= 0) {
+                $out[$category] = $tokens;
+            }
+        }
+        return $out;
     }
 }
