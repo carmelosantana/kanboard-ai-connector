@@ -428,6 +428,8 @@ class ProviderRegistry extends Base
      * the feature is not registered), user_id (default: the session user), project_id, task_id,
      * run_id, and context (category => estimated tokens, sent on the first request only).
      *
+     * An explicit context, even [], switches off the role categories structured() derives.
+     *
      * Additive on purpose: buildProvider() and structured() keep their 1.6.0 signatures, so a
      * subclass that overrides them still loads, and its override is kept by the clone. Consumers
      * that must run on older AiConnector check method_exists($registry, 'withAttribution').
@@ -538,6 +540,16 @@ class ProviderRegistry extends Base
     // ── Private helpers ───────────────────────────────────────────────────────
 
     /**
+     * One token counter for a structured() call (ModelCatalog::tokenCounter()); a test seam.
+     *
+     * @return \Closure(string): int
+     */
+    protected function tokenCounter(?string $profileId): \Closure
+    {
+        return (new ModelCatalog($this->container))->tokenCounter($profileId);
+    }
+
+    /**
      * Estimated tokens per role category: system messages, the last user message (user) and
      * every other turn (history); an empty category is left out. Accounting never fails the
      * call: on any error, no context.
@@ -548,7 +560,7 @@ class ProviderRegistry extends Base
     private function roleContext(array $messages, ?string $profileId): array
     {
         try {
-            $catalog = new ModelCatalog($this->container);
+            $count = $this->tokenCounter($profileId);
             $lastUser = null;
             foreach ($messages as $i => $m) {
                 if (($m['role'] ?? '') === 'user') {
@@ -562,7 +574,8 @@ class ProviderRegistry extends Base
                     $i === $lastUser => 'user',
                     default => 'history',
                 };
-                $context[$category] += $catalog->countTokens((string) ($m['content'] ?? ''), $profileId);
+                // Non-string content (multimodal parts) counts as empty.
+                $context[$category] += $count(is_string($m['content'] ?? null) ? $m['content'] : '');
             }
             return array_filter($context);
         } catch (\Throwable) {

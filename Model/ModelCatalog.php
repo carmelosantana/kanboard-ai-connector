@@ -99,14 +99,32 @@ class ModelCatalog extends Base
      */
     public function countTokens(string $text, ?string $profileId = null): int
     {
-        $provider = $this->providerOf($profileId);
+        return ($this->tokenCounter($profileId))($text);
+    }
+
+    /**
+     * countTokens() for one profile, with the profile and counter resolved once: for counting
+     * many texts (every message of a call) without rebuilding the counter each time. Never throws.
+     *
+     * @return \Closure(string): int
+     */
+    public function tokenCounter(?string $profileId = null): \Closure
+    {
         try {
-            $counter = TokenCounterFactory::forModel($this->counterKey($provider) . '/model');
-            return $counter->count($text);
-        } catch (\Throwable $e) {
+            $counter = TokenCounterFactory::forModel($this->counterKey($this->providerOf($profileId)) . '/model');
+        } catch (\Throwable) {
+            $counter = null;
+        }
+        return static function (string $text) use ($counter): int {
+            try {
+                if ($counter !== null) {
+                    return $counter->count($text);
+                }
+            } catch (\Throwable) {
+            }
             // Self-enforce the non-throwing contract regardless of the vendored counter.
             return max(0, (int) ceil(mb_strlen($text) / 4));
-        }
+        };
     }
 
     /**

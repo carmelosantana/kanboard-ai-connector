@@ -431,6 +431,42 @@ class UsageEventTest extends Base
         $this->assertSame(['instructions' => 5], $this->events[0]['context']);
     }
 
+    public function testACounterThatThrowsLeavesTheCallAndTheNextOneIntact(): void
+    {
+        $provider = new ReportingProvider();
+        $provider->structuredAnswer = ['title' => 'Hi'];
+        $registry = new class($this->container) extends ProviderRegistry {
+            public bool $broken = true;
+            protected function tokenCounter(?string $profileId): \Closure
+            {
+                return $this->broken
+                    ? static fn (string $text): int => throw new \RuntimeException('counter failed')
+                    : parent::tokenCounter($profileId);
+            }
+        };
+        $registry->setProviderForTesting($provider);
+        $messages = [['role' => 'user', 'content' => 'hello there']];
+
+        $this->assertSame(['title' => 'Hi'], $registry->structured($messages, self::SCHEMA));
+        $registry->broken = false;
+        $registry->structured($messages, self::SCHEMA);
+
+        $this->assertSame([], $this->events[0]['context'], 'no context when counting fails');
+        $this->assertSame(['user'], array_keys($this->events[1]['context']), 'derivation is back on for the next call');
+    }
+
+    public function testNonStringContentCountsAsEmpty(): void
+    {
+        $registry = new ProviderRegistry($this->container);
+        $roleContext = new \ReflectionMethod(ProviderRegistry::class, 'roleContext');
+        $context = $roleContext->invoke($registry, [
+            ['role' => 'system', 'content' => [['type' => 'text', 'text' => 'parts']]],
+            ['role' => 'user', 'content' => 'hello there'],
+        ], null);
+
+        $this->assertSame(['user' => (new ModelCatalog($this->container))->countTokens('hello there', null)], $context);
+    }
+
     public function testThrowingSubscriberDoesNotBreakStructured(): void
     {
         // BlockingProvider calls the listener directly (no AbstractProvider safety net), so this
