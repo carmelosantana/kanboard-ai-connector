@@ -436,8 +436,37 @@ class UrlGuardTest extends Base
     {
         $this->assertSame(
             ['2001:db8:100::/40', '64:ff9b:1:a::/64'],
-            UrlGuard::parsePrefixList("2001:DB8:100::/40\n\n 64:ff9b:1:a::/64 , 2001:db8:0100::/40")
+            UrlGuard::parsePrefixList("2001:DB8:100::/40\n\n 64:ff9b:1:a::/64 , 2001:db8:0100::/040")
         );
+    }
+
+    public function testValidNat64Prefixes(): void
+    {
+        foreach (['2001:db8::/32', '64:ff9b:1::/48', '64:ff9b:1:a::/64', '64:ff9b:1:a::/96', 'fd00:64::/96'] as $entry) {
+            $this->assertTrue(UrlGuard::isValidNat64Prefix($entry), $entry);
+        }
+    }
+
+    /**
+     * A listed prefix can only fix the layout of the local-use range from inside it: one
+     * that encloses 64:ff9b:1::/48 is not accepted, so the strict every-layout check stays.
+     */
+    public function testAPrefixEnclosingTheLocalUseRangeDoesNotReplaceItsCheck(): void
+    {
+        $this->dns(['meta.example' => ['64:ff9b:1:101:1:101:a9fe:a9fe'], 'lo.example' => ['64:ff9b:1:101:1:101:7f00:1']]);
+        foreach ([[], ['64:ff9b::/40'], ['64:ff9b::/32']] as $prefixes) {
+            $this->assertRefused(new UrlGuard([], true, $prefixes), 'http://meta.example/', UnsafeUrlException::BLOCKED_ADDRESS);
+            $this->assertRefused(new UrlGuard([], false, $prefixes), 'http://lo.example/', UnsafeUrlException::PRIVATE_NETWORK);
+        }
+    }
+
+    /** Allow-list matching takes only a canonical RFC 6052 address: zero "u" octet and suffix. */
+    public function testAllowListMatchNeedsACanonicalNat64Address(): void
+    {
+        $guard = new UrlGuard(['1.1.1.1'], false, ['2001:db8:100::/40']);
+        $this->assertSame('2001:db8:101:101:1::', $guard->check('http://[2001:db8:101:101:1::]/')['ip']);
+        $this->assertRefused($guard, 'http://[2001:db8:101:101:ff01::]/', UnsafeUrlException::HOST_NOT_ALLOWED);
+        $this->assertRefused($guard, 'http://[2001:db8:101:101:1:1::]/', UnsafeUrlException::HOST_NOT_ALLOWED);
     }
 
     /** @dataProvider invalidNat64Prefixes */
@@ -457,6 +486,14 @@ class UrlGuardTest extends Base
             'host bits set' => ['2001:db8::1/32'],
             'garbage'       => ['nat64'],
             'non-numeric'   => ['2001:db8::/3x'],
+            'well-known /32'   => ['64:ff9b::/32'],
+            'well-known /96'   => ['64:ff9b::/96'],
+            'encloses local'   => ['64:ff9b::/40'],
+            'local-use itself is fine, its parent is not' => ['64:ff9b::/48'],
+            'IPv4-mapped'      => ['::ffff:0:0/96'],
+            'IPv4-compatible'  => ['::/96'],
+            'link-local'       => ['fe80::/64'],
+            'multicast'        => ['ff00::/32'],
         ];
     }
 

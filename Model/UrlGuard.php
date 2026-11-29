@@ -210,7 +210,7 @@ class UrlGuard
             $parts = explode('/', $entry, 2);
             $bin = @inet_pton($parts[0]);
             if ($bin !== false && strlen($bin) === 16 && isset($parts[1])) {
-                $entry = inet_ntop($bin) . '/' . $parts[1];
+                $entry = inet_ntop($bin) . '/' . (ctype_digit($parts[1]) ? (string) (int) $parts[1] : $parts[1]);
             }
             if (! in_array($entry, $out, true)) {
                 $out[] = $entry;
@@ -219,18 +219,28 @@ class UrlGuard
         return $out;
     }
 
-    /** An IPv6 network with an RFC 6052 length (32, 40, 48, 56, 64, 96) and no host bits set. */
+    /**
+     * An IPv6 network with an RFC 6052 length (32, 40, 48, 56, 64, 96), no host
+     * bits set, outside the IPv4-compatible, IPv4-mapped and SIIT ranges,
+     * link-local and multicast. Inside 64:ff9b::/32 only
+     * a prefix within the local-use 64:ff9b:1::/48 is accepted: the well-known
+     * /96 is built in, and a wider one would hide the local-use check.
+     */
     public static function isValidNat64Prefix(string $entry): bool
     {
         $parts = explode('/', trim($entry));
         if (count($parts) !== 2 || ! ctype_digit($parts[1]) || ! in_array((int) $parts[1], self::NAT64_LENGTHS, true)) {
             return false;
         }
-        $bin = @inet_pton($parts[0]);
-        if ($bin === false || strlen($bin) !== 16) {
+        $bits = (int) $parts[1];
+        $bin  = @inet_pton($parts[0]);
+        if ($bin === false || strlen($bin) !== 16 || trim(substr($bin, intdiv($bits, 8)), "\0") !== '') {
             return false;
         }
-        return trim(substr($bin, intdiv((int) $parts[1], 8)), "\0") === '';
+        if (self::inAny($bin, ['::/96', '::ffff:0:0/96', '::ffff:0:0:0/96', 'fe80::/10', 'ff00::/8'])) {
+            return false;
+        }
+        return ! self::inAny($bin, ['64:ff9b::/32']) || ($bits >= 48 && self::inAny($bin, ['64:ff9b:1::/48']));
     }
 
     // ── internals ────────────────────────────────────────────────────────────────
@@ -259,15 +269,17 @@ class UrlGuard
         if ($this->entryAllowed($host)) {
             return true;
         }
-        // An IPv6 literal under a NAT64 prefix: every IPv4 it may carry must be listed.
+        // An IPv6 literal under a NAT64 prefix: in every layout it may use, it must be a
+        // canonical RFC 6052 address (zero "u" octet and suffix) whose IPv4 is listed.
         $bin = filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false ? inet_pton($host) : false;
-        $embedded = $bin !== false ? $this->nat64Embedded($bin) : [];
-        foreach ($embedded as $v4) {
-            if (! $this->entryAllowed((string) inet_ntop($v4))) {
+        $lengths = $bin !== false ? $this->nat64Lengths($bin) : [];
+        foreach ($lengths as $bits) {
+            $canonical = $bits === 96 || ($bin[8] === "\0" && trim(substr($bin, intdiv($bits, 8) + 5), "\0") === '');
+            if (! $canonical || ! $this->entryAllowed((string) inet_ntop(self::nat64Decode($bin, $bits)))) {
                 return false;
             }
         }
-        return $embedded !== [];
+        return $lengths !== [];
     }
 
     private function entryAllowed(string $host): bool
@@ -316,7 +328,7 @@ class UrlGuard
             str_starts_with($bin, str_repeat("\0", 10) . "\xff\xff") => [substr($bin, 12, 4)], // ::ffff:a.b.c.d
             str_starts_with($bin, str_repeat("\0", 8) . "\xff\xff\0\0") => [substr($bin, 12, 4)], // ::ffff:0:a.b.c.d SIIT
             str_starts_with($bin, "\x20\x02") => [substr($bin, 2, 4)], // 2002::/16 6to4
-            default => $this->nat64Embedded($bin),
+            default => array_map(fn (int $bits) => self::nat64Decode($bin, $bits), $this->nat64Lengths($bin)),
         };
         $verdict = self::classifyBin($bin);
         foreach ($embedded as $v4) {
@@ -329,12 +341,12 @@ class UrlGuard
     }
 
     /**
-     * The IPv4 addresses an IPv6 address may carry through NAT64 (RFC 6052),
-     * one per possible layout; empty when it is under no NAT64 prefix.
+     * The RFC 6052 prefix lengths an IPv6 address may use through NAT64, one per
+     * possible layout; empty when it is under no NAT64 prefix.
      *
-     * @return string[] 4-byte binary addresses
+     * @return int[]
      */
-    private function nat64Embedded(string $bin): array
+    private function nat64Lengths(string $bin): array
     {
         $lengths = [];
         foreach ($this->nat64Prefixes as [$net, $bits]) {
@@ -342,20 +354,23 @@ class UrlGuard
                 $lengths[] = $bits;
             }
         }
-        // Local-use 64:ff9b:1::/48: the operator's layout is unknown unless listed above.
-        if ($lengths === [] && self::inPrefix($bin, (string) inet_pton('64:ff9b:1::'), 48)) {
+        // Local-use 64:ff9b:1::/48: the operator's layout is unknown unless listed above
+        // (a valid listed prefix that matches here always lies inside the /48).
+        if ($lengths === [] && self::inAny($bin, ['64:ff9b:1::/48'])) {
             $lengths = [48, 56, 64, 96];
         }
-        if (self::inPrefix($bin, (string) inet_pton('64:ff9b::'), 96)) {
+        if (self::inAny($bin, ['64:ff9b::/96'])) {
             $lengths[] = 96;
         }
-        $out = [];
-        foreach (array_unique($lengths) as $bits) {
-            // RFC 6052 §2.2: the IPv4 bits skip the reserved "u" octet (bits 64-71).
-            $tail = substr($bin, 0, 8) . substr($bin, 9);
-            $out[] = substr($tail, intdiv($bits, 8) - ($bits > 64 ? 1 : 0), 4);
-        }
-        return $out;
+        return array_values(array_unique($lengths));
+    }
+
+    /** The 4-byte IPv4 address in $bin's RFC 6052 layout for a /$bits prefix. */
+    private static function nat64Decode(string $bin, int $bits): string
+    {
+        // RFC 6052 §2.2: the IPv4 bits skip the reserved "u" octet (bits 64-71).
+        $tail = substr($bin, 0, 8) . substr($bin, 9);
+        return substr($tail, intdiv($bits, 8) - ($bits > 64 ? 1 : 0), 4);
     }
 
     private static function classifyBin(string $bin): string
