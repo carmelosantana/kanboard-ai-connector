@@ -2,7 +2,7 @@
 
 All notable changes to AiConnector will be documented here.
 
-## Unreleased — 1.6.2
+## 1.6.2 — 2026-11-29
 
 ### Security
 - NAT64 addresses are judged by the IPv4 address they carry, for the well-known `64:ff9b::/96`, the local-use `64:ff9b:1::/48` (every layout it may use, unless one is listed) and any prefix in the new setting below. A NAT64 prefix only tightens the check: the IPv6 address's own class still applies.
