@@ -221,8 +221,8 @@ class UrlGuard
 
     /**
      * An IPv6 network with an RFC 6052 length (32, 40, 48, 56, 64, 96), no host
-     * bits set, outside the IPv4-compatible, IPv4-mapped and SIIT ranges,
-     * link-local and multicast. Inside 64:ff9b::/32 only
+     * bits set, outside the other IPv4-carrying ranges (IPv4-compatible,
+     * mapped, SIIT, Teredo, 6to4), link-local and multicast. Inside 64:ff9b::/32 only
      * a prefix within the local-use 64:ff9b:1::/48 is accepted: the well-known
      * /96 is built in, and a wider one would hide the local-use check.
      */
@@ -237,7 +237,9 @@ class UrlGuard
         if ($bin === false || strlen($bin) !== 16 || trim(substr($bin, intdiv($bits, 8)), "\0") !== '') {
             return false;
         }
-        if (self::inAny($bin, ['::/96', '::ffff:0:0/96', '::ffff:0:0:0/96', 'fe80::/10', 'ff00::/8'])) {
+        // Other IPv4-carrying forms (IPv4-compatible, mapped, SIIT, Teredo, 6to4), link-local, multicast:
+        // a NAT64 prefix there would give one address two IPv4 readings.
+        if (self::inAny($bin, ['::/96', '::ffff:0:0/96', '::ffff:0:0:0/96', '2001::/32', '2002::/16', 'fe80::/10', 'ff00::/8'])) {
             return false;
         }
         return ! self::inAny($bin, ['64:ff9b::/32']) || ($bits >= 48 && self::inAny($bin, ['64:ff9b:1::/48']));

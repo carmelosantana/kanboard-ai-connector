@@ -432,12 +432,16 @@ class UrlGuardTest extends Base
         $this->assertRefused($guard, 'http://ll.example/', UnsafeUrlException::BLOCKED_ADDRESS);
     }
 
-    /** Every IPv4 an address may carry is judged: a listed prefix inside 6to4 is decoded both ways. */
-    public function testNat64PrefixOverlappingAnotherEmbeddingIsJudgedBothWays(): void
+    /**
+     * A prefix inside 6to4 or Teredo would give one address two IPv4 readings; it is not
+     * accepted, so an allow-listed IPv4 cannot vouch for the other one.
+     */
+    public function testNat64PrefixInsideAnotherEmbeddingIsIgnored(): void
     {
-        $this->dns(['six.example' => ['2002:5db8:a:0:1::']]); // /40: 10.0.0.1; 6to4: 93.184.0.10
-        $this->assertSame('six.example', (new UrlGuard())->check('http://six.example/')['host']);
-        $this->assertRefused(new UrlGuard([], false, ['2002:5db8::/40']), 'http://six.example/', UnsafeUrlException::PRIVATE_NETWORK);
+        $this->assertFalse(UrlGuard::isValidNat64Prefix('2002:101::/40'));
+        $this->assertFalse(UrlGuard::isValidNat64Prefix('2001:0:101::/48'));
+        $url = 'http://[2002:101:5d:b8d8:22::]/'; // /40: 93.184.216.34; 6to4: 1.1.0.93
+        $this->assertRefused(new UrlGuard(['93.184.216.34'], false, ['2002:101::/40']), $url, UnsafeUrlException::HOST_NOT_ALLOWED);
     }
 
     public function testParseNat64PrefixList(): void
