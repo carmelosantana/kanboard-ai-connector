@@ -291,7 +291,7 @@ class UrlGuardTest extends Base
             'SIIT metadata'        => ['::ffff:0:a9fe:a9fe', UnsafeUrlException::BLOCKED_ADDRESS],
             'SIIT RFC 1918'        => ['::ffff:0:a00:1', UnsafeUrlException::PRIVATE_NETWORK],
             'local NAT64 metadata' => ['64:ff9b:1::a9fe:a9fe', UnsafeUrlException::BLOCKED_ADDRESS],
-            'local NAT64 public'   => ['64:ff9b:1:2:3::5db8:d822', UnsafeUrlException::BLOCKED_ADDRESS],
+            'local NAT64 0/8'      => ['64:ff9b:1:2:3::5db8:d822', UnsafeUrlException::BLOCKED_ADDRESS],
             'site-local'           => ['fec0::1', UnsafeUrlException::BLOCKED_ADDRESS],
         ];
     }
@@ -338,5 +338,133 @@ class UrlGuardTest extends Base
             . ' echo (new \ReflectionProperty(UrlGuard::class, "resolver"))->getValue() === null ? "inert" : "live";';
         $out = shell_exec(escapeshellarg(PHP_BINARY) . ' -n -r ' . escapeshellarg($code) . ' 2>&1');
         $this->assertSame('inert', trim((string) $out));
+    }
+
+    // ── NAT64 (#7565) ────────────────────────────────────────────────────────────
+
+    /** RFC 6052 §2.4 layouts carrying 10.0.0.5, one per prefix length. */
+    public static function networkSpecificNat64(): array
+    {
+        return [
+            '/32' => ['2001:db8::/32', '2001:db8:a00:5::'],
+            '/40' => ['2001:db8:100::/40', '2001:db8:10a:0:5::'],
+            '/48' => ['2001:db8:122::/48', '2001:db8:122:a00:0:500::'],
+            '/56' => ['2001:db8:122:300::/56', '2001:db8:122:30a:0:5::'],
+            '/64' => ['2001:db8:122:344::/64', '2001:db8:122:344:a:0:500:0'],
+            '/96' => ['2001:db8:122:344::/96', '2001:db8:122:344::a00:5'],
+        ];
+    }
+
+    /** @dataProvider networkSpecificNat64 */
+    #[DataProvider('networkSpecificNat64')]
+    public function testConfiguredNat64PrefixIsJudgedByTheEmbeddedIpv4(string $prefix, string $ip): void
+    {
+        $this->dns(['nat64.example' => [$ip]]);
+        $this->assertSame($ip, (new UrlGuard())->check('http://nat64.example/')['ip'], 'unlisted prefix: a public IPv6 address');
+        $this->assertRefused(new UrlGuard([], false, [$prefix]), 'http://nat64.example/', UnsafeUrlException::PRIVATE_NETWORK);
+        $this->assertSame($ip, (new UrlGuard([], true, [$prefix]))->check('http://nat64.example/')['ip']);
+    }
+
+    /** RFC 6052 §2.4's own examples for 192.0.2.33, matched through the allow-list. */
+    public static function rfc6052Examples(): array
+    {
+        return [
+            '/32' => ['2001:db8::/32', '2001:db8:c000:221::'],
+            '/40' => ['2001:db8:100::/40', '2001:db8:1c0:2:21::'],
+            '/48' => ['2001:db8:122::/48', '2001:db8:122:c000:2:2100::'],
+            '/56' => ['2001:db8:122:300::/56', '2001:db8:122:3c0:0:221::'],
+            '/64' => ['2001:db8:122:344::/64', '2001:db8:122:344:c0:2:2100:0'],
+            '/96' => ['2001:db8:122:344::/96', '2001:db8:122:344::c000:221'],
+        ];
+    }
+
+    /** @dataProvider rfc6052Examples */
+    #[DataProvider('rfc6052Examples')]
+    public function testAllowListedIpv4MatchesItsNat64Literal(string $prefix, string $ip): void
+    {
+        $url = 'http://[' . $ip . ']/v1';
+        $this->assertRefused(new UrlGuard(['192.0.2.33']), $url, UnsafeUrlException::HOST_NOT_ALLOWED);
+        $this->assertSame($ip, (new UrlGuard(['192.0.2.33'], false, [$prefix]))->check($url)['ip']);
+        $this->assertRefused(new UrlGuard(['192.0.2.34'], false, [$prefix]), $url, UnsafeUrlException::HOST_NOT_ALLOWED);
+    }
+
+    public function testWellKnownNat64PrefixIsAlwaysDecoded(): void
+    {
+        $this->dns(['a.example' => ['64:ff9b::a00:5'], 'b.example' => ['64:ff9b::7f00:1'], 'c.example' => ['64:ff9b::5db8:d822']]);
+        $this->assertRefused(new UrlGuard(), 'http://a.example/', UnsafeUrlException::PRIVATE_NETWORK);
+        $this->assertRefused(new UrlGuard(), 'http://b.example/', UnsafeUrlException::PRIVATE_NETWORK);
+        $this->assertSame('c.example', (new UrlGuard())->check('http://c.example/')['host']);
+        $this->assertSame('64:ff9b::5db8:d822', (new UrlGuard(['93.184.216.34']))->check('http://[64:ff9b::5db8:d822]/')['ip']);
+    }
+
+    /**
+     * 64:ff9b:1::/48 is local-use (RFC 8215): the operator picks the layout. Unlisted,
+     * every RFC 6052 layout that fits under /48 is decoded and the strictest result wins.
+     */
+    public function testLocalUseNat64IsJudgedByEveryPossibleLayout(): void
+    {
+        $this->dns([
+            'pub.example'  => ['64:ff9b:1:5d5d:5d:5d5d:5d5d:5d5d'], // 93.93.93.93 in every layout
+            'lan.example'  => ['64:ff9b:1:a0a:a:a0a:a0a:a0a'],      // 10.10.10.10 in every layout
+            'meta.example' => ['64:ff9b:1::a9fe:a9fe'],
+        ]);
+        $this->assertSame('pub.example', (new UrlGuard())->check('http://pub.example/')['host']);
+        $this->assertRefused(new UrlGuard(), 'http://lan.example/', UnsafeUrlException::PRIVATE_NETWORK);
+        $this->assertSame('lan.example', (new UrlGuard([], true))->check('http://lan.example/')['host']);
+        $this->assertRefused(new UrlGuard([], true), 'http://meta.example/', UnsafeUrlException::BLOCKED_ADDRESS);
+    }
+
+    /** A configured prefix inside 64:ff9b:1::/48 fixes the layout: only that one is decoded. */
+    public function testConfiguredLayoutReplacesTheLocalUseGuess(): void
+    {
+        $ip = '64:ff9b:1:a:5d:b8d8:2200:0'; // /64: 93.184.216.34; /48: 0.10.93.184
+        $this->dns(['nat.example' => [$ip]]);
+        $this->assertRefused(new UrlGuard(), 'http://nat.example/', UnsafeUrlException::BLOCKED_ADDRESS);
+        $this->assertSame($ip, (new UrlGuard([], false, ['64:ff9b:1:a::/64']))->check('http://nat.example/')['ip']);
+    }
+
+    /** A NAT64 prefix can only tighten the guard: the IPv6 address's own class still counts. */
+    public function testConfiguredPrefixNeverLoosensTheIpv6Class(): void
+    {
+        $this->dns(['ula.example' => ['fd00:64::5db8:d822'], 'll.example' => ['fe80::5db8:d822']]);
+        $guard = new UrlGuard([], false, ['fd00:64::/96', 'fe80::/96']);
+        $this->assertRefused($guard, 'http://ula.example/', UnsafeUrlException::PRIVATE_NETWORK);
+        $this->assertRefused($guard, 'http://ll.example/', UnsafeUrlException::BLOCKED_ADDRESS);
+    }
+
+    public function testParseNat64PrefixList(): void
+    {
+        $this->assertSame(
+            ['2001:db8:100::/40', '64:ff9b:1:a::/64'],
+            UrlGuard::parsePrefixList("2001:DB8:100::/40\n\n 64:ff9b:1:a::/64 , 2001:db8:0100::/40")
+        );
+    }
+
+    /** @dataProvider invalidNat64Prefixes */
+    #[DataProvider('invalidNat64Prefixes')]
+    public function testInvalidNat64Prefixes(string $entry): void
+    {
+        $this->assertFalse(UrlGuard::isValidNat64Prefix($entry), $entry);
+    }
+
+    public static function invalidNat64Prefixes(): array
+    {
+        return [
+            'no length'     => ['2001:db8::'],
+            'bad length'    => ['2001:db8::/33'],
+            'length 128'    => ['2001:db8::/128'],
+            'ipv4'          => ['10.0.0.0/8'],
+            'host bits set' => ['2001:db8::1/32'],
+            'garbage'       => ['nat64'],
+            'non-numeric'   => ['2001:db8::/3x'],
+        ];
+    }
+
+    public function testFromConfigReadsTheNat64Prefixes(): void
+    {
+        $this->container['configModel']->save([UrlGuard::NAT64_PREFIXES_KEY => '2001:db8::/32']);
+        $this->container['memoryCache']->flush();
+        $this->dns(['nat64.example' => ['2001:db8:a00:5::']]);
+        $this->assertRefused(UrlGuard::fromConfig($this->container['configModel']), 'http://nat64.example/', UnsafeUrlException::PRIVATE_NETWORK);
     }
 }

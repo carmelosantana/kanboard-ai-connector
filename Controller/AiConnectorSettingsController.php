@@ -44,6 +44,7 @@ class AiConnectorSettingsController extends BaseController
             'ai_test_csrf'   => $this->token->getReusableCSRFToken(),
             'allowed_hosts'  => implode("\n", UrlGuard::parseHostList((string) $this->configModel->get(UrlGuard::ALLOWED_HOSTS_KEY, ''))),
             'allow_private'  => (string) $this->configModel->get(UrlGuard::ALLOW_PRIVATE_KEY, '') === '1',
+            'nat64_prefixes' => implode("\n", UrlGuard::parsePrefixList((string) $this->configModel->get(UrlGuard::NAT64_PREFIXES_KEY, ''))),
             'ai_limits'      => (new AiQuota($this->container))->values(),
             'routing'          => (new ModelRouting($this->container))->assignments(),
             'routing_features' => $this->featuresByPlugin($registry->features()),
@@ -153,7 +154,7 @@ class AiConnectorSettingsController extends BaseController
         $this->redirectToShow();
     }
 
-    /** Save the network security settings: host allow-list + LAN opt-in. */
+    /** Save the network security settings: host allow-list, LAN opt-in, NAT64 prefixes. */
     public function saveSecurity(): void
     {
         if (! $this->userSession->isAdmin()) {
@@ -169,10 +170,18 @@ class AiConnectorSettingsController extends BaseController
             $this->redirectToShow();
             return;
         }
+        $prefixes = UrlGuard::parsePrefixList((string) ($values['nat64_prefixes'] ?? ''));
+        $invalid  = array_values(array_filter($prefixes, fn (string $p) => ! UrlGuard::isValidNat64Prefix($p)));
+        if ($invalid !== []) {
+            $this->flash->failure(t('Not a NAT64 prefix (an IPv6 network of length 32, 40, 48, 56, 64 or 96): %s', implode(', ', $invalid)));
+            $this->redirectToShow();
+            return;
+        }
 
         $this->configModel->save([
             UrlGuard::ALLOWED_HOSTS_KEY => implode("\n", $hosts),
             UrlGuard::ALLOW_PRIVATE_KEY => ! empty($values['allow_private']) ? '1' : '0',
+            UrlGuard::NAT64_PREFIXES_KEY => implode("\n", $prefixes),
         ]);
         $this->memoryCache->flush();
 

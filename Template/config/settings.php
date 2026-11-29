@@ -137,6 +137,13 @@
         <?= t('Off by default. Link-local and cloud metadata addresses (169.254.169.254, fe80::/10) stay blocked either way. Combine with the allowed hosts to permit just your LAN server.') ?>
     </p>
 
+    <?= $this->form->label(t('NAT64 prefixes'), 'nat64_prefixes') ?>
+    <textarea name="nat64_prefixes" id="nat64_prefixes" class="form-textarea" rows="2"
+              placeholder="2001:db8:100::/40"><?= $this->text->e($nat64_prefixes) ?></textarea>
+    <p class="form-help">
+        <?= t('Only if your network runs NAT64 on its own prefix: one IPv6 prefix per line, of length 32, 40, 48, 56, 64 or 96. Addresses under it are also judged by the IPv4 address they carry. 64:ff9b::/96 and 64:ff9b:1::/48 are always checked; list a prefix inside 64:ff9b:1::/48 to set its length. Leave empty if unsure.') ?>
+    </p>
+
     <div class="form-actions">
         <button type="submit" class="btn btn-blue"><?= t('Save') ?></button>
     </div>

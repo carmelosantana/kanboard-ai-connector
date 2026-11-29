@@ -304,6 +304,24 @@ class SettingsEndpointTest extends Base
         $this->assertSame('', $this->config(UrlGuard::ALLOW_PRIVATE_KEY));
     }
 
+    public function testSaveSecurityStoresTheNat64Prefixes(): void
+    {
+        $this->saveSecurity(['allowed_hosts' => '', 'nat64_prefixes' => "2001:DB8:100::/40\n64:ff9b:1:a::/64\n"]);
+
+        $this->assertArrayNotHasKey('failure', $this->flashes);
+        $this->assertSame("2001:db8:100::/40\n64:ff9b:1:a::/64", $this->config(UrlGuard::NAT64_PREFIXES_KEY));
+    }
+
+    public function testSaveSecurityRefusesInvalidNat64Prefixes(): void
+    {
+        $this->seed(UrlGuard::NAT64_PREFIXES_KEY, '2001:db8::/32');
+        $this->saveSecurity(['allowed_hosts' => '', 'nat64_prefixes' => "2001:db8::/33", 'allow_private' => '1']);
+
+        $this->assertArrayHasKey('failure', $this->flashes);
+        $this->assertSame('2001:db8::/32', $this->config(UrlGuard::NAT64_PREFIXES_KEY));
+        $this->assertSame('', $this->config(UrlGuard::ALLOW_PRIVATE_KEY));
+    }
+
     public function testTestConnectionReturnsAGenericError(): void
     {
         $this->stubAdmin([], ['profile' => 'no-such-profile-xyz', 'csrf_token' => 't']);
