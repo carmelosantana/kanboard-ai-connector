@@ -323,13 +323,15 @@ class UrlGuard
         if (strlen($bin) !== 16) {
             return self::classifyBin($bin);
         }
-        // IPv6 forms that carry an IPv4 address: judge the embedded one too.
-        $embedded = match (true) {
-            str_starts_with($bin, str_repeat("\0", 10) . "\xff\xff") => [substr($bin, 12, 4)], // ::ffff:a.b.c.d
-            str_starts_with($bin, str_repeat("\0", 8) . "\xff\xff\0\0") => [substr($bin, 12, 4)], // ::ffff:0:a.b.c.d SIIT
-            str_starts_with($bin, "\x20\x02") => [substr($bin, 2, 4)], // 2002::/16 6to4
-            default => array_map(fn (int $bits) => self::nat64Decode($bin, $bits), $this->nat64Lengths($bin)),
-        };
+        // IPv6 forms that carry an IPv4 address: judge every embedded one too.
+        $embedded = array_map(fn (int $bits) => self::nat64Decode($bin, $bits), $this->nat64Lengths($bin));
+        if (str_starts_with($bin, str_repeat("\0", 10) . "\xff\xff")            // ::ffff:a.b.c.d
+            || str_starts_with($bin, str_repeat("\0", 8) . "\xff\xff\0\0")) { // ::ffff:0:a.b.c.d SIIT
+            $embedded[] = substr($bin, 12, 4);
+        }
+        if (str_starts_with($bin, "\x20\x02")) { // 2002::/16 6to4
+            $embedded[] = substr($bin, 2, 4);
+        }
         $verdict = self::classifyBin($bin);
         foreach ($embedded as $v4) {
             $class = self::classifyBin($v4);

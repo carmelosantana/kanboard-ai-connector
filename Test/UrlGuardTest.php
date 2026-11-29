@@ -432,6 +432,14 @@ class UrlGuardTest extends Base
         $this->assertRefused($guard, 'http://ll.example/', UnsafeUrlException::BLOCKED_ADDRESS);
     }
 
+    /** Every IPv4 an address may carry is judged: a listed prefix inside 6to4 is decoded both ways. */
+    public function testNat64PrefixOverlappingAnotherEmbeddingIsJudgedBothWays(): void
+    {
+        $this->dns(['six.example' => ['2002:5db8:a:0:1::']]); // /40: 10.0.0.1; 6to4: 93.184.0.10
+        $this->assertSame('six.example', (new UrlGuard())->check('http://six.example/')['host']);
+        $this->assertRefused(new UrlGuard([], false, ['2002:5db8::/40']), 'http://six.example/', UnsafeUrlException::PRIVATE_NETWORK);
+    }
+
     public function testParseNat64PrefixList(): void
     {
         $this->assertSame(
