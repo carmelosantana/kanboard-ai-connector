@@ -30,7 +30,7 @@ class SettingsTest extends Base
         $this->container['userSession']->method('isAdmin')->willReturn(false);
     }
 
-    private function stubAdminWithForm(array $formValues, bool $csrfValid = true, array $query = []): void
+    private function stubAdminWithForm(array $formValues, bool $csrfValid = true, array $query = [], bool $post = true): void
     {
         $this->container['userSession'] = $this->getMockBuilder(\Kanboard\Core\User\UserSession::class)
             ->setConstructorArgs([$this->container])->onlyMethods(['isAdmin', 'getId'])->getMock();
@@ -42,7 +42,8 @@ class SettingsTest extends Base
         $this->container['token']->method('validateCSRFToken')->willReturn($csrfValid);
 
         $this->container['request'] = $this->getMockBuilder(\Kanboard\Core\Http\Request::class)
-            ->setConstructorArgs([$this->container])->onlyMethods(['getValues', 'getRawValue', 'getStringParam'])->getMock();
+            ->setConstructorArgs([$this->container])->onlyMethods(['isPost', 'getValues', 'getRawValue', 'getStringParam'])->getMock();
+        $this->container['request']->method('isPost')->willReturn($post);
         $this->container['request']->method('getValues')->willReturn($formValues);
         $this->container['request']->method('getRawValue')->willReturn('dummy-csrf');
         $this->container['request']->method('getStringParam')->willReturnCallback(
@@ -55,15 +56,6 @@ class SettingsTest extends Base
     {
         try {
             (new AiConnectorSettingsController($this->container))->save();
-        } catch (\Throwable $e) {
-            // redirect() exits/throws in test context — expected.
-        }
-    }
-
-    private function driveDelete(): void
-    {
-        try {
-            (new AiConnectorSettingsController($this->container))->delete();
         } catch (\Throwable $e) {
             // redirect() exits/throws in test context — expected.
         }
@@ -193,8 +185,10 @@ class SettingsTest extends Base
         $this->seed(ProviderRegistry::KEY_PREFIX . 'p1', 'p1-key');
         $this->seed(ProviderRegistry::KEY_PREFIX . 'p2', 'p2-key');
 
-        $this->stubAdminWithForm(['profile_id' => 'p1']);
-        $this->driveDelete();
+        $this->stubAdminWithForm(['profile_id' => 'p1', 'confirmed' => '1']);
+        $this->container['response'] = $this->createMock(\Kanboard\Core\Http\Response::class);
+        $this->container['response']->expects($this->once())->method('redirect');
+        (new AiConnectorSettingsController($this->container))->delete();
 
         $r = new ProviderRegistry($this->container);
         $profiles = $r->getProfiles();
@@ -234,6 +228,38 @@ class SettingsTest extends Base
 
         // Unknown id is rejected; the seeded default must be untouched.
         $this->assertSame('p1', (new ProviderRegistry($this->container))->getDefaultProfileId());
+    }
+
+    public function testDeleteRequiresPostAndExplicitConfirmation(): void
+    {
+        $this->seed(ProviderRegistry::PROFILES_KEY, json_encode([
+            ['id' => 'p1', 'label' => 'Claude', 'provider' => 'anthropic', 'model' => 'm', 'base_url' => ''],
+        ]));
+        $this->seed(ProviderRegistry::KEY_PREFIX . 'p1', 'stored-key');
+        $this->stubAdminWithForm(['profile_id' => 'p1', 'confirmed' => '1'], post: false);
+        try {
+            (new AiConnectorSettingsController($this->container))->delete();
+            $this->fail('GET must be refused.');
+        } catch (AccessForbiddenException) {
+            $this->assertNotNull((new ProviderRegistry($this->container))->findProfile('p1'));
+        }
+    }
+
+    public function testUnconfirmedPostCannotRemoveAProfile(): void
+    {
+        $this->seed(ProviderRegistry::PROFILES_KEY, json_encode([
+            ['id' => 'p1', 'label' => 'Claude', 'provider' => 'anthropic', 'model' => 'm', 'base_url' => ''],
+        ]));
+        $this->seed(ProviderRegistry::KEY_PREFIX . 'p1', 'stored-key');
+        $this->stubAdminWithForm(['profile_id' => 'p1']);
+        try {
+            (new AiConnectorSettingsController($this->container))->delete();
+            $this->fail('POST without confirmed=1 must be refused.');
+        } catch (AccessForbiddenException) {
+            $registry = new ProviderRegistry($this->container);
+            $this->assertNotNull($registry->findProfile('p1'));
+            $this->assertTrue($registry->hasStoredKey('p1'));
+        }
     }
 
     public function testSaveRejectsBadCsrf(): void

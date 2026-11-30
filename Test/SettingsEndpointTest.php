@@ -5,7 +5,12 @@ require_once 'tests/units/Base.php';
 defined('AICONNECTOR_TESTING') || define('AICONNECTOR_TESTING', true);
 
 use Kanboard\Plugin\AiConnector\Controller\AiConnectorSettingsController;
+use Kanboard\Core\Http\Request;
+use Kanboard\Core\Plugin\Hook;
+use Kanboard\Plugin\AiConnector\Model\AiQuota;
+use Kanboard\Plugin\AiConnector\Model\ModelRouting;
 use Kanboard\Plugin\AiConnector\Model\ProviderRegistry;
+use Kanboard\Plugin\AiConnector\Plugin;
 use Kanboard\Plugin\AiConnector\Model\UrlGuard;
 use KanboardTests\units\Base;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -60,7 +65,7 @@ class SettingsEndpointTest extends Base
         $this->seed(ProviderRegistry::KEY_PREFIX . 'p1', $key);
     }
 
-    private function stubAdmin(array $formValues, array $query = []): void
+    private function stubAdmin(array $formValues, array $query = [], bool $post = true): void
     {
         $session = $this->getMockBuilder(\Kanboard\Core\User\UserSession::class)
             ->setConstructorArgs([$this->container])->onlyMethods(['isAdmin', 'getId'])->getMock();
@@ -75,7 +80,8 @@ class SettingsEndpointTest extends Base
         $this->container['token'] = $token;
 
         $request = $this->getMockBuilder(\Kanboard\Core\Http\Request::class)
-            ->setConstructorArgs([$this->container])->onlyMethods(['getValues', 'getRawValue', 'getStringParam'])->getMock();
+            ->setConstructorArgs([$this->container])->onlyMethods(['isPost', 'getValues', 'getRawValue', 'getStringParam'])->getMock();
+        $request->method('isPost')->willReturn($post);
         $request->method('getValues')->willReturn($formValues);
         $request->method('getRawValue')->willReturn('dummy-csrf');
         $request->method('getStringParam')->willReturnCallback(fn (string $p, $d = '') => $query[$p] ?? $d);
@@ -88,7 +94,7 @@ class SettingsEndpointTest extends Base
         $this->container['flash'] = $flash;
 
         $response = $this->getMockBuilder(\Kanboard\Core\Http\Response::class)
-            ->setConstructorArgs([$this->container])->onlyMethods(['redirect', 'json'])->getMock();
+            ->setConstructorArgs([$this->container])->onlyMethods(['redirect', 'json', 'html'])->getMock();
         $response->method('json')->willReturnCallback(function ($data) { $this->json = $data; });
         $this->container['response'] = $response;
     }
@@ -266,8 +272,8 @@ class SettingsEndpointTest extends Base
 
     private function saveSecurity(array $values): void
     {
-        $this->stubAdmin($values);
-        (new AiConnectorSettingsController($this->container))->saveSecurity();
+        $this->stubAdmin($values + array_map('strval', (new AiQuota($this->container))->values()));
+        (new AiConnectorSettingsController($this->container))->saveSettings();
     }
 
     private function config(string $key): string
@@ -322,14 +328,85 @@ class SettingsEndpointTest extends Base
         $this->assertSame('', $this->config(UrlGuard::ALLOW_PRIVATE_KEY));
     }
 
+    public function testOnePostPersistsAllThreeSettingsSections(): void
+    {
+        $this->seedProfile('anthropic', '');
+        $this->container['hook']->on(ProviderRegistry::FEATURES_HOOK, fn () => [
+            ['id' => 'example.one', 'label' => 'One', 'plugin' => 'Example'],
+        ]);
+        $this->stubAdmin([
+            'allowed_hosts' => 'api.openai.com',
+            'allow_private' => '1',
+            'nat64_prefixes' => '2001:db8::/32',
+            'plugins' => ['Example' => 'p1'],
+            'available' => ['p1' => '1'],
+            AiQuota::REQUESTS_PER_HOUR => '5',
+            AiQuota::MAX_INPUT_CHARS => '100',
+            AiQuota::MAX_CONCURRENT => '2',
+        ]);
+        (new AiConnectorSettingsController($this->container))->saveSettings();
+
+        $this->assertSame('api.openai.com', $this->config(UrlGuard::ALLOWED_HOSTS_KEY));
+        $this->assertSame('1', $this->config(UrlGuard::ALLOW_PRIVATE_KEY));
+        $this->assertSame('2001:db8::/32', $this->config(UrlGuard::NAT64_PREFIXES_KEY));
+        $this->assertSame(['Example' => 'p1'], (new ModelRouting($this->container))->assignments()['plugins']);
+        $this->assertTrue((new ProviderRegistry($this->container))->findProfile('p1')['available']);
+        $this->assertSame([5, 100, 2], array_values((new AiQuota($this->container))->values()));
+    }
+
+    public function testRetiredRoutesGiveNotFound(): void
+    {
+        $this->stubAdmin([]);
+        $this->container['request'] = new Request($this->container);
+        $this->container['hook'] = new Hook();
+        $this->container['route']->enable();
+        $controller = new AiConnectorSettingsController($this->container);
+        $this->container['response']->expects($this->exactly(6))->method('html')->with($this->anything(), 404);
+        foreach (['security' => 'saveSecurity', 'routing' => 'saveRouting', 'limits' => 'saveLimits'] as $path => $oldAction) {
+            $this->container['request']->setParams([
+                'controller' => 'AiConnectorSettingsController',
+                'plugin' => 'AiConnector',
+                'action' => $oldAction,
+            ]);
+            (new Plugin($this->container))->initialize();
+            $this->assertFalse(is_callable([$controller, $oldAction]), $oldAction);
+
+            $this->container['router']->dispatch();
+            $queryAction = $this->container['router']->getAction();
+            $controller->$queryAction();
+
+            $route = $this->container['route']->findRoute('ai-connector/' . $path);
+            $this->assertSame('AiConnector', $route['plugin']);
+            $controller->{$route['action']}();
+        }
+    }
+
+    public function testConfirmRemoveRendersTheNamedProfileAndConfirmedPost(): void
+    {
+        $this->seedProfile('anthropic', '');
+        $this->stubAdmin([], ['profile' => 'p1'], post: false);
+        $this->container['response']->expects($this->once())->method('html')->with($this->callback(function (string $html): bool {
+            $doc = \Dom\HTMLDocument::createFromString($html, LIBXML_NOERROR);
+            $this->assertStringContainsString('Remove the profile “P”?', $doc->querySelector('p')->textContent);
+            $form = $doc->querySelector('form[method="post"]');
+            $this->assertStringContainsString('action=delete', $form->getAttribute('action'));
+            $this->assertNotNull($form->querySelector('input[name="csrf_token"]'));
+            $this->assertNotNull($form->querySelector('input[name="profile_id"][value="p1"]'));
+            $this->assertNotNull($form->querySelector('input[name="confirmed"][value="1"]'));
+            return true;
+        }));
+        (new AiConnectorSettingsController($this->container))->confirmRemove();
+    }
+
     public function testTestConnectionReturnsAGenericError(): void
     {
         $this->stubAdmin([], ['profile' => 'no-such-profile-xyz', 'csrf_token' => 't']);
         (new AiConnectorSettingsController($this->container))->testConnection();
 
+        $this->assertSame(['ok', 'message'], array_keys($this->json));
         $this->assertFalse($this->json['ok']);
-        $this->assertStringNotContainsString('no-such-profile-xyz', $this->json['error']);
-        $this->assertStringNotContainsString('AiConnector]', $this->json['error']);
+        $this->assertStringNotContainsString('no-such-profile-xyz', $this->json['message']);
+        $this->assertStringNotContainsString('AiConnector]', $this->json['message']);
     }
 
     public function testTestConnectionExplainsAGuardRefusal(): void
@@ -338,9 +415,10 @@ class SettingsEndpointTest extends Base
         $this->stubAdmin([], ['profile' => 'p1', 'csrf_token' => 't']);
         (new AiConnectorSettingsController($this->container))->testConnection();
 
+        $this->assertSame(['ok', 'message'], array_keys($this->json));
         $this->assertFalse($this->json['ok']);
-        $this->assertStringContainsString('always blocked', $this->json['error']);
-        $this->assertStringNotContainsString('super-secret-key', $this->json['error']);
+        $this->assertStringContainsString('always blocked', $this->json['message']);
+        $this->assertStringNotContainsString('super-secret-key', $this->json['message']);
     }
 
     public function testTestConnectionCountsAgainstTheAdminsQuota(): void
@@ -352,7 +430,8 @@ class SettingsEndpointTest extends Base
         $this->stubAdmin([], ['profile' => 'p1', 'csrf_token' => 't']);
         (new AiConnectorSettingsController($this->container))->testConnection();
 
+        $this->assertSame(['ok', 'message'], array_keys($this->json));
         $this->assertFalse($this->json['ok']);
-        $this->assertStringContainsString('AI limit', $this->json['error']);
+        $this->assertStringContainsString('AI limit', $this->json['message']);
     }
 }

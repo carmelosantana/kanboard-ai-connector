@@ -40,16 +40,30 @@ class Plugin extends Base
         ]);
 
         // ── Settings routes ───────────────────────────────────────────────────
-        $this->route->addRoute('ai-connector/settings', 'AiConnectorSettingsController', 'show');
-        $this->route->addRoute('ai-connector/save',     'AiConnectorSettingsController', 'save');
-        $this->route->addRoute('ai-connector/security', 'AiConnectorSettingsController', 'saveSecurity');
-        $this->route->addRoute('ai-connector/limits',   'AiConnectorSettingsController', 'saveLimits');
-        $this->route->addRoute('ai-connector/routing',  'AiConnectorSettingsController', 'saveRouting');
+        $settingsRoutes = [
+            'settings' => 'show',
+            'save' => 'save',
+            'confirm-remove' => 'confirmRemove',
+            'delete' => 'delete',
+            'default' => 'setDefault',
+            'test' => 'testConnection',
+            'security' => 'retiredSettingsAction',
+            'limits' => 'retiredSettingsAction',
+            'routing' => 'retiredSettingsAction',
+        ];
+        foreach ($settingsRoutes as $path => $action) {
+            $this->route->addRoute('ai-connector/' . $path, 'AiConnectorSettingsController', $action, 'AiConnector');
+        }
+        $this->route->addRoute('ai-connector/save-settings', 'AiConnectorSettingsController', 'saveSettings', 'AiConnector');
+        // Core reports an unknown query-string action as an internal error.
+        // Route those legacy URLs through the same 404 as their pretty URLs.
+        if (in_array($this->request->getStringParam('plugin'), ['AiConnector', 'aiConnector'], true)
+            && in_array($this->request->getStringParam('controller'), ['AiConnectorSettingsController', 'aiConnectorSettingsController'], true)
+            && in_array($this->request->getStringParam('action'), ['saveSecurity', 'saveLimits', 'saveRouting'], true)) {
+            $this->request->setParams(['action' => 'retiredSettingsAction']);
+        }
         $this->route->addRoute('ai-connector/project/:project_id', 'AiConnectorProjectController', 'show', 'AiConnector');
         $this->route->addRoute('ai-connector/project/:project_id/save', 'AiConnectorProjectController', 'saveProject', 'AiConnector');
-        $this->route->addRoute('ai-connector/delete',   'AiConnectorSettingsController', 'delete');
-        $this->route->addRoute('ai-connector/default',  'AiConnectorSettingsController', 'setDefault');
-        $this->route->addRoute('ai-connector/test',     'AiConnectorSettingsController', 'testConnection');
         // Its own rule: the old shared name SettingsController took core's admin rule; this one would fall to the app-user default (#7337).
         $this->applicationAccessMap->add('AiConnectorSettingsController', '*', Role::APP_ADMIN);
         $this->projectAccessMap->add('AiConnectorProjectController', ['show', 'saveProject'], Role::PROJECT_MANAGER);

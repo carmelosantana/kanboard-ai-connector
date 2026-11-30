@@ -4,6 +4,7 @@ require_once 'tests/units/Base.php';
 
 use Kanboard\Core\Controller\AccessForbiddenException;
 use Kanboard\Plugin\AiConnector\Controller\AiConnectorSettingsController;
+use Kanboard\Plugin\AiConnector\Model\AiQuota;
 use Kanboard\Plugin\AiConnector\Model\ModelRouting;
 use Kanboard\Plugin\AiConnector\Model\ProviderRegistry;
 use KanboardTests\units\Base;
@@ -47,15 +48,16 @@ class RoutingSettingsTest extends Base
         $this->container['token']->method('validateCSRFToken')->willReturn($csrfValid);
 
         $this->container['request'] = $this->getMockBuilder(\Kanboard\Core\Http\Request::class)
-            ->setConstructorArgs([$this->container])->onlyMethods(['getValues', 'getRawValue'])->getMock();
-        $this->container['request']->method('getValues')->willReturn($form);
+            ->setConstructorArgs([$this->container])->onlyMethods(['isPost', 'getValues', 'getRawValue'])->getMock();
+        $this->container['request']->method('isPost')->willReturn(true);
+        $this->container['request']->method('getValues')->willReturn($form + array_map('strval', (new AiQuota($this->container))->values()));
         $this->container['request']->method('getRawValue')->willReturn('dummy-csrf');
     }
 
     private function saveRouting(): void
     {
         try {
-            (new AiConnectorSettingsController($this->container))->saveRouting();
+            (new AiConnectorSettingsController($this->container))->saveSettings();
         } catch (\Throwable $e) {
             if ($e instanceof AccessForbiddenException) {
                 throw $e;
@@ -145,11 +147,11 @@ class RoutingSettingsTest extends Base
 
     public function testTheRouteControllerAndTemplateAreWired(): void
     {
-        $this->assertStringContainsString("'ai-connector/routing'", file_get_contents(dirname(__DIR__).'/Plugin.php'));
+        $this->assertStringContainsString("'ai-connector/save-settings'", file_get_contents(dirname(__DIR__).'/Plugin.php'));
         $controller = file_get_contents(dirname(__DIR__).'/Controller/AiConnectorSettingsController.php');
         $this->assertStringContainsString("'routing_broken'", $controller);
         $template = file_get_contents(dirname(__DIR__).'/Template/config/settings.php');
-        foreach (["'saveRouting'", "t('Model routing')", "t('Available to users')", "t('Lock')"] as $needle) {
+        foreach (["'saveSettings'", "t('Model routing')", "t('Available to users')", "t('Lock')"] as $needle) {
             $this->assertStringContainsString($needle, $template);
         }
     }

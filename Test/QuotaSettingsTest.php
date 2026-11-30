@@ -22,7 +22,8 @@ class QuotaSettingsTest extends Base
         $this->container['token']->method('validateCSRFToken')->willReturn($csrfValid);
 
         $this->container['request'] = $this->getMockBuilder(\Kanboard\Core\Http\Request::class)
-            ->setConstructorArgs([$this->container])->onlyMethods(['getValues', 'getRawValue'])->getMock();
+            ->setConstructorArgs([$this->container])->onlyMethods(['isPost', 'getValues', 'getRawValue'])->getMock();
+        $this->container['request']->method('isPost')->willReturn(true);
         $this->container['request']->method('getValues')->willReturn($form);
         $this->container['request']->method('getRawValue')->willReturn('dummy-csrf');
     }
@@ -30,7 +31,7 @@ class QuotaSettingsTest extends Base
     private function driveSaveLimits(): void
     {
         try {
-            (new AiConnectorSettingsController($this->container))->saveLimits();
+            (new AiConnectorSettingsController($this->container))->saveSettings();
         } catch (\Throwable $e) {
             if ($e instanceof AccessForbiddenException) {
                 throw $e;
@@ -75,9 +76,9 @@ class QuotaSettingsTest extends Base
 
     public function testTheRouteIsRegisteredAndTheTemplatePostsEveryField(): void
     {
-        $this->assertStringContainsString("'ai-connector/limits'", file_get_contents(dirname(__DIR__).'/Plugin.php'));
+        $this->assertStringContainsString("'ai-connector/save-settings'", file_get_contents(dirname(__DIR__).'/Plugin.php'));
         $template = file_get_contents(dirname(__DIR__).'/Template/config/settings.php');
-        $this->assertStringContainsString("'saveLimits'", $template);
+        $this->assertStringContainsString("'saveSettings'", $template);
         $this->assertStringContainsString('AiQuota::FIELDS', $template);
     }
 

@@ -38,13 +38,7 @@
             <td><?= $this->text->e($p['model']) ?></td>
             <td>
                 <?= $this->url->link(t('Edit'), 'AiConnectorSettingsController', 'show', ['plugin' => 'AiConnector', 'edit' => $p['id']]) ?>
-                &nbsp;
-                <form method="post" style="display:inline"
-                      action="<?= $this->url->href('AiConnectorSettingsController', 'delete', ['plugin' => 'AiConnector']) ?>">
-                    <?= $this->form->csrf() ?>
-                    <input type="hidden" name="profile_id" value="<?= $this->text->e($p['id']) ?>">
-                    <button type="submit" class="btn btn-red"><?= t('Remove') ?></button>
-                </form>
+                <?= $this->modal->confirm('trash-o', t('Remove'), 'AiConnectorSettingsController', 'confirmRemove', ['plugin' => 'AiConnector', 'profile' => $p['id']]) ?>
             </td>
         </tr>
     <?php endforeach ?>
@@ -119,7 +113,7 @@
 </p>
 
 <form method="post"
-      action="<?= $this->url->href('AiConnectorSettingsController', 'saveSecurity', ['plugin' => 'AiConnector']) ?>">
+      action="<?= $this->url->href('AiConnectorSettingsController', 'saveSettings', ['plugin' => 'AiConnector']) ?>">
     <?= $this->form->csrf() ?>
 
     <?= $this->form->label(t('Allowed hosts'), 'allowed_hosts') ?>
@@ -144,11 +138,6 @@
         <?= t('Only if your network runs NAT64 on its own prefix: one IPv6 prefix per line, of length 32, 40, 48, 56, 64 or 96. Addresses under it are also judged by the IPv4 address they carry. 64:ff9b::/96 and 64:ff9b:1::/48 are always checked; list a prefix inside 64:ff9b:1::/48 to set its length. Leave empty if unsure.') ?>
     </p>
 
-    <div class="form-actions">
-        <button type="submit" class="btn btn-blue"><?= t('Save') ?></button>
-    </div>
-</form>
-
 <hr>
 <h3><?= t('Model routing') ?></h3>
 <p class="form-help">
@@ -161,9 +150,6 @@ foreach ($routing_broken as $b) {
     $broken[$b['level'] . '.' . $b['key']] = $b['reason'];
 }
 ?>
-<form method="post"
-      action="<?= $this->url->href('AiConnectorSettingsController', 'saveRouting', ['plugin' => 'AiConnector']) ?>">
-    <?= $this->form->csrf() ?>
 
     <h4><?= t('Available to users') ?></h4>
     <?php foreach ($profiles as $p): ?>
@@ -225,20 +211,12 @@ foreach ($routing_broken as $b) {
     </table>
     </div>
     <?php endif ?>
-    <div class="form-actions">
-        <button type="submit" class="btn btn-blue"><?= t('Save') ?></button>
-    </div>
-</form>
-
 <hr>
 <h3><?= t('AI Limits') ?></h3>
 <p class="form-help">
     <?= t('Every plugin that uses AI through AI Connector (Kensho, Subtask Generator, Time Invoice, Time Report and others) checks these before each request, so no one can run up the provider bill. The hourly limit is shared by all of a person\'s AI features.') ?>
 </p>
 
-<form method="post"
-      action="<?= $this->url->href('AiConnectorSettingsController', 'saveLimits', ['plugin' => 'AiConnector']) ?>">
-    <?= $this->form->csrf() ?>
     <?php foreach (\Kanboard\Plugin\AiConnector\Model\AiQuota::FIELDS as $key => $label): ?>
         <?= $this->form->label(t($label), $key) ?>
         <input type="number" min="1" max="<?= \Kanboard\Plugin\AiConnector\Model\AiQuota::CEILINGS[$key] ?>" step="1" required name="<?= $this->text->e($key) ?>" id="form-<?= $this->text->e($key) ?>"

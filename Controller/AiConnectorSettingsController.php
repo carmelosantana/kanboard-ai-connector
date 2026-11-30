@@ -154,55 +154,55 @@ class AiConnectorSettingsController extends BaseController
         $this->redirectToShow();
     }
 
-    /** Save the network security settings: host allow-list, LAN opt-in, NAT64 prefixes. */
-    public function saveSecurity(): void
+    public function saveSettings(): void
     {
-        if (! $this->userSession->isAdmin()) {
+        if (! $this->userSession->isAdmin() || ! $this->request->isPost()) {
             throw new AccessForbiddenException();
         }
         $this->checkCSRFForm();
 
         $values = $this->request->getValues();
+        $security = $this->networkSettings($values);
+        $routing = $this->routingSettings($values);
+        if ($security !== null && $routing !== null && $this->saveLimits($values)) {
+            if ($this->configModel->save($security + $routing)) {
+                $this->flash->success(t('Settings saved.'));
+            } else {
+                $this->flash->failure(t('Settings could not be saved.'));
+            }
+            $this->memoryCache->flush();
+        }
+        $this->redirectToShow();
+    }
+
+    /** Return the network settings to write, or report invalid input. */
+    private function networkSettings(array $values): ?array
+    {
         $hosts  = UrlGuard::parseHostList((string) ($values['allowed_hosts'] ?? ''));
         $invalid = array_values(array_filter($hosts, fn (string $h) => ! UrlGuard::isValidHostEntry($h)));
         if ($invalid !== []) {
             $this->flash->failure(t('Not a host name or IP address: %s', implode(', ', $invalid)));
-            $this->redirectToShow();
-            return;
+            return null;
         }
         $prefixes = UrlGuard::parsePrefixList((string) ($values['nat64_prefixes'] ?? ''));
         $invalid  = array_values(array_filter($prefixes, fn (string $p) => ! UrlGuard::isValidNat64Prefix($p)));
         if ($invalid !== []) {
             $this->flash->failure(t('Not a NAT64 prefix (an IPv6 network of length 32, 40, 48, 56, 64 or 96): %s', implode(', ', $invalid)));
-            $this->redirectToShow();
-            return;
+            return null;
         }
 
-        $this->configModel->save([
+        return [
             UrlGuard::ALLOWED_HOSTS_KEY => implode("\n", $hosts),
             UrlGuard::ALLOW_PRIVATE_KEY => ! empty($values['allow_private']) ? '1' : '0',
             UrlGuard::NAT64_PREFIXES_KEY => implode("\n", $prefixes),
-        ]);
-        $this->memoryCache->flush();
-
-        $this->flash->success(t('Network security settings saved.'));
-        $this->redirectToShow();
+        ];
     }
 
-    /**
-     * Save Model routing: plugin and feature assignments, locked features and each profile's
-     * "available to users" flag. Every value is checked first; on any error nothing is saved.
-     */
-    public function saveRouting(): void
+    /** Check plugin, feature and profile options before changing anything. */
+    private function routingSettings(array $values): ?array
     {
-        if (! $this->userSession->isAdmin()) {
-            throw new AccessForbiddenException();
-        }
-        $this->checkCSRFForm();
-
         $registry = new ProviderRegistry($this->container);
         $routing = new ModelRouting($this->container);
-        $values = $this->request->getValues();
         $profiles = $registry->getProfiles();
         $ids = array_column($profiles, 'id');
 
@@ -217,25 +217,16 @@ class AiConnectorSettingsController extends BaseController
 
         if ($errors !== []) {
             $this->flash->failure(t('Model routing not saved.') . ' ' . implode(' ', $errors));
-            $this->redirectToShow();
-            return;
+            return null;
         }
 
         foreach ($profiles as $i => $p) {
             $profiles[$i]['available'] = isset($available[$p['id']]);
         }
-        $saved = $this->configModel->save([
+        return [
             ProviderRegistry::PROFILES_KEY => json_encode(array_values($profiles)),
             ModelRouting::CONFIG_KEY => json_encode($clean),
-        ]);
-        $this->memoryCache->flush();
-        if (! $saved) {
-            $this->flash->failure(t('Model routing not saved.'));
-            $this->redirectToShow();
-            return;
-        }
-        $this->flash->success(t('Model routing saved.'));
-        $this->redirectToShow();
+        ];
     }
 
     /**
@@ -252,57 +243,75 @@ class AiConnectorSettingsController extends BaseController
         return $out;
     }
 
-    /** Save the AI limits (AiQuota): every field a whole number of 1 or more, or nothing is saved. */
-    public function saveLimits(): void
+    private function saveLimits(array $values): bool
+    {
+        $errors = (new AiQuota($this->container))->save($values);
+        if ($errors !== []) {
+            $this->flash->failure(t('AI limits not saved.') . ' ' . implode(' ', $errors));
+            return false;
+        }
+        return true;
+    }
+
+    public function retiredSettingsAction(): void
+    {
+        $this->response->html(t('Page not found'), 404);
+    }
+
+    public function confirmRemove(): void
     {
         if (! $this->userSession->isAdmin()) {
+            throw new AccessForbiddenException();
+        }
+
+        $id = $this->request->getStringParam('profile', '');
+        $profile = is_string($id) ? (new ProviderRegistry($this->container))->findProfile($id) : null;
+        if ($profile === null) {
+            $this->response->html(t('Profile not found.'), 404);
+            return;
+        }
+        $this->response->html($this->template->render('AiConnector:config/remove_confirm', [
+            'profile' => $profile,
+        ]));
+    }
+
+    public function delete(): void
+    {
+        if (! $this->userSession->isAdmin() || ! $this->request->isPost()) {
             throw new AccessForbiddenException();
         }
         $this->checkCSRFForm();
 
         $values = $this->request->getValues();
-        $posted = [];
-        foreach (array_keys(AiQuota::FIELDS) as $key) {
-            $posted[$key] = $values[$key] ?? null;
-        }
-        $errors = (new AiQuota($this->container))->save($posted);
-        if ($errors !== []) {
-            $this->flash->failure(t('AI limits not saved.') . ' ' . implode(' ', $errors));
-        } else {
-            $this->memoryCache->flush();
-            $this->flash->success(t('AI limits saved.'));
-        }
-        $this->redirectToShow();
-    }
-
-    public function delete(): void
-    {
-        if (! $this->userSession->isAdmin()) {
+        if (($values['confirmed'] ?? null) !== '1') {
             throw new AccessForbiddenException();
         }
-        $this->checkCSRFForm();
 
-        // The forms POST profile_id in the body; getStringParam() only reads the query string.
-        $id = trim((string) ($this->request->getValues()['profile_id'] ?? ''));
+        $id = $values['profile_id'] ?? '';
         $registry = new ProviderRegistry($this->container);
+        if (! is_string($id) || $registry->findProfile($id) === null) {
+            $this->response->html(t('Profile not found.'), 404);
+            return;
+        }
+
         $profiles = array_values(array_filter(
             $registry->getProfiles(),
             fn (array $p) => $p['id'] !== $id
         ));
-
-        $this->configModel->save([ProviderRegistry::PROFILES_KEY => json_encode($profiles)]);
-        $this->configModel->save([ProviderRegistry::KEY_PREFIX . $id => '']);
-        // See save(): memoryCache is not invalidated by configModel->save().
-        $this->memoryCache->flush();
-
-        // Fix up the default if we removed it.
-        if ($this->configModel->get(ProviderRegistry::DEFAULT_KEY, '') === $id) {
-            $newDefault = $profiles[0]['id'] ?? '';
-            $this->configModel->save([ProviderRegistry::DEFAULT_KEY => $newDefault]);
-            $this->memoryCache->flush();
+        $settings = [
+            ProviderRegistry::PROFILES_KEY => json_encode($profiles),
+            ProviderRegistry::KEY_PREFIX . $id => '',
+        ];
+        if ($registry->getDefaultProfileId() === $id) {
+            $settings[ProviderRegistry::DEFAULT_KEY] = $profiles[0]['id'] ?? '';
         }
 
-        $this->flash->success(t('Profile removed.'));
+        if ($this->configModel->save($settings)) {
+            $this->flash->success(t('Profile removed.'));
+        } else {
+            $this->flash->failure(t('Profile could not be removed.'));
+        }
+        $this->memoryCache->flush();
         $this->redirectToShow();
     }
 
@@ -329,20 +338,21 @@ class AiConnectorSettingsController extends BaseController
 
     /**
      * Test a profile's connection: build its provider and make a minimal
-     * structured() call. Admin + reusable-CSRF gated. Returns {ok} / {ok,error}
+     * structured() call. Admin and CSRF gated. Returns {ok,message}
      * — never the key or the raw model output.
      */
     public function testConnection(): void
     {
         if (! $this->userSession->isAdmin()) {
-            $this->response->json(['ok' => false, 'error' => t('Access denied.')]);
+            $this->response->json(['ok' => false, 'message' => t('Access denied.')]);
             return;
         }
 
-        // The Test Connection button fetches via GET with csrf_token in the query
-        // string — checkReusableGETCSRFParam() validates the reusable token from
-        // $_GET (checkReusableCSRFParam() reads $_POST only, so it would 403).
-        $this->checkReusableGETCSRFParam();
+        if ($this->request->isPost()) {
+            $this->checkCSRFForm();
+        } else {
+            $this->checkReusableGETCSRFParam();
+        }
 
         $profileId = $this->request->getStringParam('profile', '');
         $prompt = 'Reply with ok=true to confirm the connection works.';
@@ -360,7 +370,7 @@ class AiConnectorSettingsController extends BaseController
             // A test is a real provider request: it counts against the admin's own AI limits.
             $refusal = (new AiQuota($this->container))->consume((int) $this->userSession->getId(), 'aiconnector.test_connection', [$prompt, $schema]);
             if ($refusal !== null) {
-                $this->response->json(['ok' => false, 'error' => $refusal]);
+                $this->response->json(['ok' => false, 'message' => $refusal]);
                 return;
             }
             $registry->structured(
@@ -368,16 +378,16 @@ class AiConnectorSettingsController extends BaseController
                 $schema,
                 $profileId !== '' ? $profileId : null
             );
-            $this->response->json(['ok' => true]);
+            $this->response->json(['ok' => true, 'message' => t('Connection successful.')]);
         } catch (UnsafeUrlException $e) {
             // The guard's own message names only the host and the reason.
             $this->logger->error(sprintf('[AiConnector] Test connection refused by the URL guard: %s', $e->reason));
-            $this->response->json(['ok' => false, 'error' => $e->getMessage()]);
+            $this->response->json(['ok' => false, 'message' => $e->getMessage()]);
         } catch (\Throwable $e) {
             // Provider errors can carry upstream response text: log the class
             // and code only, and give the browser a generic message.
             $this->logger->error(sprintf('[AiConnector] Test connection failed: %s (code %s)', get_class($e), (string) $e->getCode()));
-            $this->response->json(['ok' => false, 'error' => t('Connection failed. Check the profile settings; details are in the server log.')]);
+            $this->response->json(['ok' => false, 'message' => t('Connection failed. Check the profile settings; details are in the server log.')]);
         }
     }
 
