@@ -136,6 +136,22 @@ class SettingsEndpointTest extends Base
         $this->assertSame('p1', (new ProviderRegistry($this->container))->getDefaultProfileId());
     }
 
+    public function testReplacingAndRemovingAKeyRefusesTheEntireProfileSave(): void
+    {
+        $this->seedProfile('anthropic', '');
+        $this->save([
+            'provider' => 'anthropic', 'label' => 'Changed profile', 'model' => 'another-model',
+            'api_key_remove' => '1', 'api_key' => 'replacement-key-must-never-render',
+        ]);
+
+        $profile = (new ProviderRegistry($this->container))->findProfile('p1');
+        $this->assertSame('P', $profile['label']);
+        $this->assertSame('m', $profile['model']);
+        $this->assertSame('stored-key', $this->storedKey());
+        $this->assertArrayNotHasKey('success', $this->flashes);
+        $this->assertArrayHasKey('failure', $this->flashes);
+    }
+
     public function testChangingTheBaseUrlHostClearsTheStoredKey(): void
     {
         $this->seedProfile('openai', 'https://api.openai.com/v1');
@@ -426,6 +442,16 @@ class SettingsEndpointTest extends Base
         $this->assertFalse($this->json['ok']);
         $this->assertStringNotContainsString('no-such-profile-xyz', $this->json['message']);
         $this->assertStringNotContainsString('AiConnector]', $this->json['message']);
+    }
+
+    public function testTestConnectionRefusesGetEvenWithAReusableToken(): void
+    {
+        $this->stubAdmin([], ['profile' => 'p1', 'csrf_token' => 't'], post: false);
+        $this->container['response']->expects($this->once())->method('json')
+            ->with(['ok' => false, 'message' => 'Access denied.'], 403);
+        (new AiConnectorSettingsController($this->container))->testConnection();
+
+        $this->assertSame(0, $this->container['db']->table(AiQuota::TABLE)->count());
     }
 
     public function testTestConnectionExplainsAGuardRefusal(): void

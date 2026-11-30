@@ -21,7 +21,8 @@ use Kanboard\Plugin\AiConnector\Model\UrlGuard;
  */
 class AiConnectorSettingsController extends BaseController
 {
-    private const SETTINGS_ERRORS = 'aiconnector_settings_errors';
+    private const SETTINGS_REJECTION = 'aiconnector_settings_rejection';
+    private const KEY_CONFLICT = 'aiconnector_key_conflict';
 
     public function show(): void
     {
@@ -34,23 +35,28 @@ class AiConnectorSettingsController extends BaseController
         $editProfile = is_string($editId) && $editId !== '' ? $registry->findProfile($editId) : null;
         $storedKey = $editProfile !== null && $registry->hasStoredKey($editProfile['id']);
         $environmentKey = $editProfile !== null && $registry->resolveKey($editProfile['provider'], '') !== '';
-        $errors = session_get(self::SETTINGS_ERRORS) ?? [];
-        session_remove(self::SETTINGS_ERRORS);
+        $rejection = session_get(self::SETTINGS_REJECTION) ?? [];
+        session_remove(self::SETTINGS_REJECTION);
+        $keyConflict = session_get(self::KEY_CONFLICT) === ($editProfile['id'] ?? '');
+        session_remove(self::KEY_CONFLICT);
+        $profiles = $registry->getProfiles();
 
         $this->response->html($this->helper->layout->config('AiConnector:config/settings', [
             'title'          => t('Settings') . ' &gt; ' . t('AI Connector'),
-            'profiles'       => $registry->getProfiles(),
+            'profiles'       => $profiles,
             'default_id'     => $registry->getDefaultProfileId(),
             'providers'      => ProviderRegistry::PROVIDERS,
             'default_models' => ProviderRegistry::DEFAULT_MODELS,
             'edit_profile'   => $editProfile,
             'edit_key_state' => $storedKey ? 'stored' : ($environmentKey ? 'env' : 'unset'),
-            'settings_errors' => $errors,
-            'allowed_hosts'  => implode("\n", UrlGuard::parseHostList((string) $this->configModel->get(UrlGuard::ALLOWED_HOSTS_KEY, ''))),
-            'allow_private'  => (string) $this->configModel->get(UrlGuard::ALLOW_PRIVATE_KEY, '') === '1',
-            'nat64_prefixes' => implode("\n", UrlGuard::parsePrefixList((string) $this->configModel->get(UrlGuard::NAT64_PREFIXES_KEY, ''))),
-            'ai_limits'      => (new AiQuota($this->container))->values(),
-            'routing'          => (new ModelRouting($this->container))->assignments(),
+            'edit_key_error' => $keyConflict ? t('Choose either a new key or Remove, not both') : null,
+            'settings_errors' => $rejection['errors'] ?? [],
+            'allowed_hosts'  => $rejection['allowed_hosts'] ?? implode("\n", UrlGuard::parseHostList((string) $this->configModel->get(UrlGuard::ALLOWED_HOSTS_KEY, ''))),
+            'allow_private'  => $rejection['allow_private'] ?? ((string) $this->configModel->get(UrlGuard::ALLOW_PRIVATE_KEY, '') === '1'),
+            'nat64_prefixes' => $rejection['nat64_prefixes'] ?? implode("\n", UrlGuard::parsePrefixList((string) $this->configModel->get(UrlGuard::NAT64_PREFIXES_KEY, ''))),
+            'ai_limits'      => $rejection['ai_limits'] ?? (new AiQuota($this->container))->values(),
+            'routing'          => $rejection['routing'] ?? (new ModelRouting($this->container))->assignments(),
+            'routing_available' => $rejection['routing_available'] ?? array_column($profiles, 'available', 'id'),
             'routing_features' => $this->featuresByPlugin($registry->features()),
             'routing_resolved' => array_map(fn (array $f) => $registry->resolve($f['id']), $registry->features()),
             'routing_broken'   => $registry->brokenAssignments(),
@@ -66,6 +72,18 @@ class AiConnectorSettingsController extends BaseController
 
         $values   = $this->request->getValues();
         $registry = new ProviderRegistry($this->container);
+
+        $id = trim((string) ($values['profile_id'] ?? ''));
+        $submitted = trim((string) ($values['api_key'] ?? ''));
+        $replaceKey = $submitted !== '' && $submitted !== ProviderRegistry::KEY_PLACEHOLDER;
+        $removeKey = ($values['api_key_remove'] ?? null) === '1';
+        if ($replaceKey && $removeKey) {
+            $editId = $registry->findProfile($id)['id'] ?? '';
+            session_set(self::KEY_CONFLICT, $editId);
+            $this->flash->failure(t('Profile not saved.'));
+            $this->redirectToShow($editId);
+            return;
+        }
 
         $provider = (string) ($values['provider'] ?? '');
         if (! array_key_exists($provider, ProviderRegistry::PROVIDERS)) {
@@ -100,7 +118,6 @@ class AiConnectorSettingsController extends BaseController
             $label = ProviderRegistry::PROVIDERS[$provider];
         }
 
-        $id = trim((string) ($values['profile_id'] ?? ''));
         $profiles = $registry->getProfiles();
         $previous = $id !== '' ? $registry->findProfile($id) : null;
         $isNew = $previous === null;
@@ -133,14 +150,13 @@ class AiConnectorSettingsController extends BaseController
         // Key: only persist a real (non-placeholder, non-empty) submission.
         // A stored key belongs to the endpoint it was entered for: when the
         // provider or base URL host changes, it must be entered again.
-        $submitted = trim((string) ($values['api_key'] ?? ''));
         $keyCleared = false;
-        if (($values['api_key_remove'] ?? null) === '1') {
+        if ($removeKey) {
             if ($previous !== null && $registry->hasStoredKey($id)) {
                 $this->configModel->save([ProviderRegistry::KEY_PREFIX . $id => '']);
                 $this->memoryCache->flush();
             }
-        } elseif ($submitted !== '' && $submitted !== ProviderRegistry::KEY_PLACEHOLDER) {
+        } elseif ($replaceKey) {
             $this->configModel->save([ProviderRegistry::KEY_PREFIX . $id => $submitted]);
             $this->memoryCache->flush();
         } elseif ($previous !== null
@@ -173,17 +189,29 @@ class AiConnectorSettingsController extends BaseController
         $values = $this->request->getValues();
         $errors = [];
         $security = $this->networkSettings($values, $errors);
-        $routing = $this->routingSettings($values, $errors);
+        [$profiles, $routing] = $this->routingSettings($values, $errors);
         if ($errors === []) {
             $errors = $this->saveLimits($values);
         }
 
         if ($errors !== []) {
-            session_set(self::SETTINGS_ERRORS, $errors);
+            $stringFields = array_filter($values, 'is_string');
+            session_set(self::SETTINGS_REJECTION, [
+                'errors' => $errors,
+                'allowed_hosts' => $stringFields['allowed_hosts'] ?? '',
+                'allow_private' => ($stringFields['allow_private'] ?? null) === '1',
+                'nat64_prefixes' => $stringFields['nat64_prefixes'] ?? '',
+                'ai_limits' => array_intersect_key($stringFields, AiQuota::FIELDS) + array_fill_keys(array_keys(AiQuota::FIELDS), ''),
+                'routing' => $routing,
+                'routing_available' => array_column($profiles, 'available', 'id'),
+            ]);
             $this->flash->failure(t('Settings were not saved.') . ' ' . implode(' ', $errors));
         } else {
-            session_remove(self::SETTINGS_ERRORS);
-            if ($this->configModel->save($security + $routing)) {
+            session_remove(self::SETTINGS_REJECTION);
+            if ($this->configModel->save($security + [
+                ProviderRegistry::PROFILES_KEY => json_encode(array_values($profiles)),
+                ModelRouting::CONFIG_KEY => json_encode($routing),
+            ])) {
                 $this->flash->success(t('Settings saved.'));
             } else {
                 $this->flash->failure(t('Settings could not be saved.'));
@@ -241,10 +269,7 @@ class AiConnectorSettingsController extends BaseController
         foreach ($profiles as $i => $p) {
             $profiles[$i]['available'] = isset($available[$p['id']]);
         }
-        return [
-            ProviderRegistry::PROFILES_KEY => json_encode(array_values($profiles)),
-            ModelRouting::CONFIG_KEY => json_encode($clean),
-        ];
+        return [$profiles, $clean];
     }
 
     /**
@@ -356,17 +381,12 @@ class AiConnectorSettingsController extends BaseController
      */
     public function testConnection(): void
     {
-        if (! $this->userSession->isAdmin()) {
-            $this->response->json(['ok' => false, 'message' => t('Access denied.')]);
+        if (! $this->userSession->isAdmin() || ! $this->request->isPost()) {
+            $this->response->json(['ok' => false, 'message' => t('Access denied.')], 403);
             return;
         }
 
-        if ($this->request->isPost()) {
-            $this->checkCSRFForm();
-        } else {
-            $this->checkReusableGETCSRFParam();
-        }
-
+        $this->checkCSRFForm();
         $this->response->json($this->connectionResult());
     }
 
@@ -433,8 +453,12 @@ class AiConnectorSettingsController extends BaseController
         return 'p_' . substr(hash('sha256', $label . '|' . $count . '|' . microtime()), 0, 8);
     }
 
-    private function redirectToShow(): void
+    private function redirectToShow(string $editId = ''): void
     {
-        $this->response->redirect($this->helper->url->to('AiConnectorSettingsController', 'show', ['plugin' => 'AiConnector']));
+        $params = ['plugin' => 'AiConnector'];
+        if ($editId !== '') {
+            $params['edit'] = $editId;
+        }
+        $this->response->redirect($this->helper->url->to('AiConnectorSettingsController', 'show', $params));
     }
 }

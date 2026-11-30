@@ -90,7 +90,7 @@ $limitDetails = [
 
                 <div data-part="editor">
                     <h4><?= $edit_profile ? t('Edit profile') : t('Add profile') ?></h4>
-                    <form method="post" action="<?= $this->url->href($settingsController, 'save', $plugin) ?>">
+                    <form method="post" action="<?= $this->url->href($settingsController, 'save', $plugin) ?>" data-settings-form>
                         <?= $this->form->csrf() ?>
                         <input type="hidden" name="profile_id" value="<?= $this->text->e($edit_profile['id'] ?? '') ?>">
 
@@ -140,35 +140,43 @@ $limitDetails = [
                         </div>
 
                         <div data-slot="setting" data-kind="secret" data-width="lg">
-                            <label for="ai-api-key"><?= $edit_key_state === 'stored' ? t('Replace API key') : t('API key') ?></label>
+                            <label for="ai-api-key"><?= t('API key') ?></label>
                             <p class="form-help" data-part="desc" id="ai-api-key-desc">
                                 <?= t('Leave blank to retain a stored key. The server can supply a key through environment variables. Ollama does not require one.') ?>
                             </p>
                             <div data-part="control">
                                 <div data-slot="secret" data-state="<?= $edit_key_state ?>">
                                     <div data-part="current">
-                                        <?= match ($edit_key_state) {
+                                        <span><?= match ($edit_key_state) {
                                             'stored' => t('Stored key'),
                                             'env' => t('Key supplied by the server environment'),
                                             default => t('No key set'),
-                                        } ?>
+                                        } ?></span>
+                                        <?php if ($edit_key_state === 'stored'): ?>
+                                            <button type="button" class="btn" data-action="replace"><?= t('Replace') ?></button>
+                                            <button type="button" class="btn" data-action="remove"><?= t('Remove') ?></button>
+                                        <?php endif ?>
                                     </div>
-                                    <div data-part="entry">
-                                        <input type="password" name="api_key" id="ai-api-key" class="form-text" value=""
-                                               autocomplete="new-password" aria-describedby="ai-api-key-desc">
+                                    <?php // Harbor CSS hides collapsed direct children even if its script is unavailable. ?>
+                                    <div>
+                                        <div data-part="entry"<?= $edit_key_state === 'stored' ? ' data-collapsed' : '' ?>>
+                                            <input type="password" name="api_key" id="ai-api-key" class="form-text" value=""
+                                                   autocomplete="new-password" <?= $fieldAttributes('ai-api-key', $edit_key_error) ?>>
+                                            <button type="button" class="btn" data-action="reveal" aria-controls="ai-api-key" aria-pressed="false"><?= t('Show') ?></button>
+                                        </div>
                                     </div>
+                                    <input type="hidden" name="api_key_remove" value="0">
                                     <?php if ($edit_key_state === 'stored'): ?>
-                                        <div>
-                                            <label for="ai-api-key-remove">
-                                                <input type="checkbox" id="ai-api-key-remove" name="api_key_remove" value="1" aria-describedby="ai-api-key-remove-desc">
-                                                <?= t('Remove stored key') ?>
-                                            </label>
-                                            <p class="form-help" data-part="desc" id="ai-api-key-remove-desc">
+                                        <details>
+                                            <summary><?= t('Remove stored key manually') ?></summary>
+                                            <label for="ai-api-key-remove"><input type="checkbox" id="ai-api-key-remove" name="api_key_remove" value="1" aria-describedby="ai-api-key-remove-desc"> <?= t('Remove stored key') ?></label>
+                                            <p class="form-help" id="ai-api-key-remove-desc">
                                                 <?= t('Clear the stored key when you save this profile. A server environment key can still be used.') ?>
                                             </p>
-                                        </div>
+                                        </details>
                                     <?php endif ?>
                                 </div>
+                                <?php $fieldError('ai-api-key', $edit_key_error); ?>
                             </div>
                         </div>
                         <div class="form-actions">
@@ -257,7 +265,7 @@ $limitDetails = [
                             </p>
                             <div data-part="control">
                                 <input type="checkbox" id="<?= $id ?>" name="available[<?= $this->text->e($profile['id']) ?>]" value="1"
-                                       role="switch" data-slot="switch" aria-describedby="<?= $id ?>-desc" <?= $profile['available'] ? 'checked' : '' ?>>
+                                       role="switch" data-slot="switch" aria-describedby="<?= $id ?>-desc" <?= ! empty($routing_available[$profile['id']]) ? 'checked' : '' ?>>
                             </div>
                         </div>
                     <?php endforeach ?>
@@ -333,7 +341,7 @@ $limitDetails = [
                         <div data-part="control">
                             <span data-part="with-unit">
                                 <input type="number" min="1" max="<?= AiQuota::CEILINGS[$key] ?>" step="1" required name="<?= $key ?>" id="<?= $id ?>"
-                                       class="form-number" value="<?= (int) $ai_limits[$key] ?>" <?= $fieldAttributes($id, $error) ?>>
+                                       class="form-number" value="<?= $this->text->e((string) $ai_limits[$key]) ?>" <?= $fieldAttributes($id, $error) ?>>
                                 <?= $unit ?>
                             </span>
                             <?php $fieldError($id, $error); ?>
@@ -351,7 +359,11 @@ $limitDetails = [
                     default => t('%d fields need fixing', count($settings_errors)),
                 } ?>
             </span>
-            <button type="reset" class="btn" data-action="discard"><?= t('Discard') ?></button>
+            <?php if ($settings_errors !== []): ?>
+                <a class="btn" data-action="discard" href="<?= $this->url->href($settingsController, 'show', $plugin) ?>"><?= t('Discard') ?></a>
+            <?php else: ?>
+                <button type="reset" class="btn" data-action="discard"><?= t('Discard') ?></button>
+            <?php endif ?>
             <button type="submit" class="btn btn-blue"><?= t('Save') ?></button>
         </div>
     </form>

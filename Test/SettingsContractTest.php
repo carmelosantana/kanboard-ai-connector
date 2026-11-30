@@ -80,8 +80,8 @@ final class SettingsContractTest extends Base
         $this->assertSame('split', $page->getAttribute('data-layout'));
         $this->assertCount(0, $content->querySelectorAll('[style], .btn-grey'));
 
-        $this->assertCount(1, $page->querySelectorAll('form[data-settings-form]'));
-        $form = $page->querySelector('form[data-settings-form]');
+        $this->assertCount(1, $page->querySelectorAll('form[action*="action=saveSettings"]'));
+        $form = $page->querySelector('form[data-settings-form][action*="action=saveSettings"]');
         $this->assertSame('post', $form->getAttribute('method'));
         $this->assertStringContainsString('action=saveSettings', $form->getAttribute('action'));
         $this->assertNotNull($form->querySelector('input[name="csrf_token"]'));
@@ -133,8 +133,6 @@ final class SettingsContractTest extends Base
             $this->assertSame($width, $field->closest('[data-slot="setting"]')->getAttribute('data-width'), $name);
             $this->assertNotNull($field->closest('[data-part="control"]'), $name);
         }
-        $this->assertNotNull($editor->querySelector('[data-slot="secret"][data-state="stored"] input[type="password"][name="api_key"][value=""]'));
-        $this->assertNotNull($editor->querySelector('[data-slot="secret"] input[name="api_key_remove"]'));
         $this->assertStringNotContainsString('test-stored-key-must-never-render', $this->html);
         $this->assertNotNull($form->querySelector('[data-slot="list-editor"] textarea[name="allowed_hosts"]'));
         $this->assertCount(3, $form->querySelectorAll('[data-part="with-unit"] input[type="number"]'));
@@ -143,6 +141,60 @@ final class SettingsContractTest extends Base
             $this->assertNotNull($desc);
             $this->assertNotSame('', trim($desc->textContent));
         }
+    }
+
+    public function testSecretSupportsHarborAndNativeControls(): void
+    {
+        $doc = $this->document();
+        $form = $doc->querySelector('[data-part="editor"] form[data-settings-form]');
+        $this->assertNotNull($form, 'Harbor only binds secrets inside forms marked data-settings-form');
+        $secret = $form->querySelector('[data-slot="secret"][data-state="stored"]');
+        $this->assertNotNull($secret);
+        foreach (['replace', 'remove'] as $action) {
+            $this->assertNotNull($secret->querySelector('[data-part="current"] button[type="button"][data-action="' . $action . '"]'));
+        }
+        $entry = $secret->querySelector('[data-part="entry"][data-collapsed]');
+        $this->assertNotNull($entry);
+        $this->assertNotNull($entry->querySelector('input[type="password"][name="api_key"][value=""]'));
+        $this->assertNotNull($entry->querySelector('button[type="button"][data-action="reveal"][aria-controls="ai-api-key"]'));
+        $this->assertFalse($entry->parentElement->isSameNode($secret), 'Harbor CSS collapses direct children even without JavaScript');
+        $this->assertNull($entry->closest('[hidden], details:not([open])'));
+
+        // With no Harbor script, checking the native control submits 1 after the hidden default.
+        $flags = $secret->querySelectorAll('input[name="api_key_remove"]');
+        $this->assertCount(2, $flags);
+        $this->assertSame('hidden', $flags[0]->getAttribute('type'));
+        $this->assertSame('0', $flags[0]->getAttribute('value'));
+        $this->assertSame('checkbox', $flags[1]->getAttribute('type'));
+        $this->assertSame('1', $flags[1]->getAttribute('value'));
+        $this->assertNull($flags[1]->closest('[hidden], noscript'));
+        $this->assertNotNull($flags[1]->closest('details')->querySelector('summary'));
+    }
+
+    public function testConflictingKeyChangesRenderAFieldErrorWithAnEmptyKey(): void
+    {
+        $request = $this->createMock(Request::class);
+        $request->method('getRawValue')->with('csrf_token')->willReturn($this->container['token']->getCSRFToken());
+        $request->method('getValues')->willReturn([
+            'profile_id' => 'p1', 'provider' => 'anthropic', 'api_key_remove' => '1',
+            'api_key' => 'replacement-key-must-never-render',
+        ]);
+        $request->method('getStringParam')->with('edit', '')->willReturn('p1');
+        unset($this->container['request']);
+        $this->container['request'] = $request;
+        $this->container['response']->expects($this->once())->method('redirect')
+            ->with($this->stringContains('edit=p1'));
+        (new AiConnectorSettingsController($this->container))->save();
+
+        $doc = $this->document();
+        $key = $doc->getElementById('ai-api-key');
+        $this->assertSame('true', $key->getAttribute('aria-invalid'));
+        $this->assertSame('', $key->getAttribute('value'));
+        $this->assertContains('ai-api-key-error', explode(' ', $key->getAttribute('aria-describedby')));
+        $error = $doc->getElementById('ai-api-key-error');
+        $this->assertFalse($error->hasAttribute('hidden'));
+        $this->assertSame('Choose either a new key or Remove, not both', trim($error->textContent));
+        $this->assertStringNotContainsString('replacement-key-must-never-render', $this->html);
     }
 
     public function testOnlyAiConnectorSettingsRequestTheHarborModule(): void
@@ -159,12 +211,25 @@ final class SettingsContractTest extends Base
         }
     }
 
-    public function testRejectedSettingsPointToTheFieldError(): void
+    public function testRejectedSettingsShowTheFieldErrorAndKeepPendingEdits(): void
     {
         $request = $this->createMock(Request::class);
         $request->method('isPost')->willReturn(true);
         $request->method('getRawValue')->with('csrf_token')->willReturn($this->container['token']->getCSRFToken());
-        $request->method('getValues')->willReturn(['allowed_hosts' => 'https://api.openai.com']);
+        $hosts = "https://api.openai.com\nother.example.com";
+        $request->method('getValues')->willReturn([
+            'allowed_hosts' => $hosts,
+            'allow_private' => '1',
+            'nat64_prefixes' => '64:ff9b:1:a::/64',
+            'plugins' => ['Example' => 'p2'],
+            'features' => ['example.one' => 'p1'],
+            'locked' => ['example.one'],
+            'available' => ['p1' => '1'],
+            AiQuota::REQUESTS_PER_HOUR => '7',
+            AiQuota::MAX_INPUT_CHARS => '100',
+            AiQuota::MAX_CONCURRENT => '2',
+            'api_key' => 'unrelated-posted-key-must-never-render',
+        ]);
         $request->method('getStringParam')->willReturn('');
         unset($this->container['request']);
         $this->container['request'] = $request;
@@ -180,5 +245,19 @@ final class SettingsContractTest extends Base
         $this->assertStringContainsString('https://api.openai.com', $error->textContent);
         $this->assertContains($error->getAttribute('id'), explode(' ', $field->getAttribute('aria-describedby')));
         $this->assertSame('1 field needs fixing', trim($doc->querySelector('[data-slot="save-bar"] [data-part="state"]')->textContent));
+        $this->assertNotNull($doc->querySelector('[data-slot="save-bar"] a[data-action="discard"][href*="action=show"]'));
+        $this->assertSame($hosts, $field->textContent);
+        $this->assertSame('64:ff9b:1:a::/64', $doc->querySelector('[name="nat64_prefixes"]')->textContent);
+        $this->assertNotNull($doc->querySelector('[name="allow_private"][checked]'));
+        $this->assertNotNull($doc->querySelector('[name="plugins[Example]"] option[value="p2"][selected]'));
+        $this->assertNotNull($doc->querySelector('[name="features[example.one]"] option[value="p1"][selected]'));
+        $this->assertNotNull($doc->querySelector('[name="locked[]"][value="example.one"][checked]'));
+        $this->assertNotNull($doc->querySelector('[name="available[p1]"][checked]'));
+        $this->assertNull($doc->querySelector('[name="available[p2]"][checked]'));
+        foreach ([AiQuota::REQUESTS_PER_HOUR => '7', AiQuota::MAX_INPUT_CHARS => '100', AiQuota::MAX_CONCURRENT => '2'] as $limit => $value) {
+            $this->assertSame($value, $doc->querySelector('[name="' . $limit . '"]')->getAttribute('value'));
+        }
+        $this->assertStringNotContainsString('unrelated-posted-key-must-never-render', $this->html);
+        $this->assertSame('', $this->container['configModel']->get(AiQuota::REQUESTS_PER_HOUR, ''));
     }
 }

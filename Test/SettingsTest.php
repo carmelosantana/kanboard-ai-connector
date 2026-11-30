@@ -276,13 +276,18 @@ class SettingsTest extends Base
 
     public function testTestConnectionNonAdminReturnsError(): void
     {
-        // Non-admin path returns a JSON error (ok=false) rather than throwing
-        // AccessForbiddenException; the endpoint is also GET-CSRF gated. We assert
-        // the source guards to keep the behavior verifiable without HTTP.
-        $src = file_get_contents(dirname(__DIR__) . '/Controller/AiConnectorSettingsController.php');
-        $this->assertStringContainsString('checkReusableGETCSRFParam', $src,
-            'testConnection() must validate the reusable CSRF token from the GET param');
-        $this->assertStringContainsString('isAdmin', $src);
+        $this->stubNonAdmin();
+        $response = $this->createMock(\Kanboard\Core\Http\Response::class);
+        $response->expects($this->once())->method('json')->with(['ok' => false, 'message' => 'Access denied.']);
+        $this->container['response'] = $response;
+        (new AiConnectorSettingsController($this->container))->testConnection();
+    }
+
+    public function testTestConnectionPostNeedsCsrf(): void
+    {
+        $this->stubAdminWithForm([], csrfValid: false);
+        $this->expectException(AccessForbiddenException::class);
+        (new AiConnectorSettingsController($this->container))->testConnection();
     }
 
     public function testTestConnectionResponseNeverIncludesRawResult(): void
