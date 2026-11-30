@@ -2,6 +2,16 @@
 
 All notable changes to AiConnector will be documented here.
 
+## 1.7.0 — 2026-11-30
+
+### Added
+- **Usage events for plugin authors.** Every physical provider request now dispatches one `aiconnector.usage` Kanboard event (`ProviderRegistry::USAGE_EVENT`) with numeric metadata only: profile, provider type, base-URL origin, requested and answered model, operation, duration, failure flag, and input, cache-read, cache-write, output and reasoning tokens. Prompt and response text, tool arguments and schemas are never included. Purser 1.0.0 records these events.
+- `ProviderRegistry::withAttribution(array)` returns a copy whose providers report usage with the caller's `feature`, `plugin`, `user_id`, `project_id`, `task_id`, `run_id` and an optional `context` of category => estimated tokens. `buildProvider()` and `structured()` keep their 1.6 signatures; code that must run on older AiConnector checks `method_exists($registry, 'withAttribution')`.
+- `structured()` reports role context categories for its request unless the caller passes its own `context`. `AiStream` attributes every stream to its feature, project and user with no change in the host.
+
+### Notes
+- Accounting never fails an AI call: an error while building or dispatching a usage event, a subscriber's included, is caught and logged by exception class only.
+
 ## 1.6.2 — 2026-11-29
 
 ### Security

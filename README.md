@@ -460,6 +460,32 @@ Before building an `AiRequest`, the host:
   dropped for an invalid name or id).
 - Requires the PHP `mbstring` extension (php-agents needs it, and so does Kanboard).
 
+## Usage events (v1.7.0+)
+
+Each physical provider request dispatches one `aiconnector.usage` Kanboard event
+(`ProviderRegistry::USAGE_EVENT`). Its payload is numeric metadata and attribution only:
+`profile_id`, `provider_type`, `base_url` (origin only), `requested_model`, `model`,
+`operation`, `feature`, `request_id`, `response_id`, `duration_ms`, `failed`, the token counts
+`input`, `cache_read`, `cache_write`, `output` and `reasoning`, `usage_complete`, `plugin`,
+`user_id`, `project_id`, `task_id`, `run_id` and `context`. Prompt and response text never
+appear in it.
+
+Attribute your calls with `withAttribution()`, which returns a copy of the registry:
+
+```php
+$registry = new ProviderRegistry($this->container);
+if (method_exists($registry, 'withAttribution')) { // AiConnector 1.7.0+
+    $registry = $registry->withAttribution(['feature' => 'myplugin.summary', 'project_id' => $projectId]);
+}
+$result = $registry->structured($messages, $schema);
+```
+
+All keys are optional. `plugin` is used only when `feature` is not a registered feature;
+`user_id` defaults to the session user; `context` (category => estimated tokens, at most 16
+short lowercase names) goes on the first request only. A usage event that fails to build or
+dispatch is logged by exception class and never fails the AI call. `AiStream` attributes its
+streams by itself.
+
 ## ModelCatalog API (v1.1.0+)
 
 Discover a model's context window and estimate token counts. Construct it like
