@@ -21,6 +21,8 @@ use Kanboard\Plugin\AiConnector\Model\UrlGuard;
  */
 class AiConnectorSettingsController extends BaseController
 {
+    private const SETTINGS_ERRORS = 'aiconnector_settings_errors';
+
     public function show(): void
     {
         if (! $this->userSession->isAdmin()) {
@@ -28,8 +30,12 @@ class AiConnectorSettingsController extends BaseController
         }
 
         $registry = new ProviderRegistry($this->container);
-        $editId   = $this->request->getStringParam('edit', '');
-        $editProfile = $editId !== '' ? $registry->findProfile($editId) : null;
+        $editId = $this->request->getStringParam('edit', '');
+        $editProfile = is_string($editId) && $editId !== '' ? $registry->findProfile($editId) : null;
+        $storedKey = $editProfile !== null && $registry->hasStoredKey($editProfile['id']);
+        $environmentKey = $editProfile !== null && $registry->resolveKey($editProfile['provider'], '') !== '';
+        $errors = session_get(self::SETTINGS_ERRORS) ?? [];
+        session_remove(self::SETTINGS_ERRORS);
 
         $this->response->html($this->helper->layout->config('AiConnector:config/settings', [
             'title'          => t('Settings') . ' &gt; ' . t('AI Connector'),
@@ -38,10 +44,8 @@ class AiConnectorSettingsController extends BaseController
             'providers'      => ProviderRegistry::PROVIDERS,
             'default_models' => ProviderRegistry::DEFAULT_MODELS,
             'edit_profile'   => $editProfile,
-            'edit_has_key'   => $editProfile !== null ? $registry->hasStoredKey($editProfile['id']) : false,
-            // Reusable CSRF token for the (external) Test-Connection fetch (Task 4).
-            // MUST be generated here — `token` is not a template helper.
-            'ai_test_csrf'   => $this->token->getReusableCSRFToken(),
+            'edit_key_state' => $storedKey ? 'stored' : ($environmentKey ? 'env' : 'unset'),
+            'settings_errors' => $errors,
             'allowed_hosts'  => implode("\n", UrlGuard::parseHostList((string) $this->configModel->get(UrlGuard::ALLOWED_HOSTS_KEY, ''))),
             'allow_private'  => (string) $this->configModel->get(UrlGuard::ALLOW_PRIVATE_KEY, '') === '1',
             'nat64_prefixes' => implode("\n", UrlGuard::parsePrefixList((string) $this->configModel->get(UrlGuard::NAT64_PREFIXES_KEY, ''))),
@@ -131,7 +135,12 @@ class AiConnectorSettingsController extends BaseController
         // provider or base URL host changes, it must be entered again.
         $submitted = trim((string) ($values['api_key'] ?? ''));
         $keyCleared = false;
-        if ($submitted !== '' && $submitted !== ProviderRegistry::KEY_PLACEHOLDER) {
+        if (($values['api_key_remove'] ?? null) === '1') {
+            if ($previous !== null && $registry->hasStoredKey($id)) {
+                $this->configModel->save([ProviderRegistry::KEY_PREFIX . $id => '']);
+                $this->memoryCache->flush();
+            }
+        } elseif ($submitted !== '' && $submitted !== ProviderRegistry::KEY_PLACEHOLDER) {
             $this->configModel->save([ProviderRegistry::KEY_PREFIX . $id => $submitted]);
             $this->memoryCache->flush();
         } elseif ($previous !== null
@@ -162,9 +171,18 @@ class AiConnectorSettingsController extends BaseController
         $this->checkCSRFForm();
 
         $values = $this->request->getValues();
-        $security = $this->networkSettings($values);
-        $routing = $this->routingSettings($values);
-        if ($security !== null && $routing !== null && $this->saveLimits($values)) {
+        $errors = [];
+        $security = $this->networkSettings($values, $errors);
+        $routing = $this->routingSettings($values, $errors);
+        if ($errors === []) {
+            $errors = $this->saveLimits($values);
+        }
+
+        if ($errors !== []) {
+            session_set(self::SETTINGS_ERRORS, $errors);
+            $this->flash->failure(t('Settings were not saved.') . ' ' . implode(' ', $errors));
+        } else {
+            session_remove(self::SETTINGS_ERRORS);
             if ($this->configModel->save($security + $routing)) {
                 $this->flash->success(t('Settings saved.'));
             } else {
@@ -176,30 +194,34 @@ class AiConnectorSettingsController extends BaseController
     }
 
     /** Return the network settings to write, or report invalid input. */
-    private function networkSettings(array $values): ?array
+    private function networkSettings(array $values, array &$errors): array
     {
-        $hosts  = UrlGuard::parseHostList((string) ($values['allowed_hosts'] ?? ''));
+        $postedHosts = $values['allowed_hosts'] ?? '';
+        $hosts = UrlGuard::parseHostList(is_string($postedHosts) ? $postedHosts : '');
         $invalid = array_values(array_filter($hosts, fn (string $h) => ! UrlGuard::isValidHostEntry($h)));
-        if ($invalid !== []) {
-            $this->flash->failure(t('Not a host name or IP address: %s', implode(', ', $invalid)));
-            return null;
+        if (! is_string($postedHosts) || $invalid !== []) {
+            $errors['allowed_hosts'] = $invalid === []
+                ? t('Enter one host name or IP address per line.')
+                : t('Not a host name or IP address: %s', implode(', ', $invalid));
         }
-        $prefixes = UrlGuard::parsePrefixList((string) ($values['nat64_prefixes'] ?? ''));
+        $postedPrefixes = $values['nat64_prefixes'] ?? '';
+        $prefixes = UrlGuard::parsePrefixList(is_string($postedPrefixes) ? $postedPrefixes : '');
         $invalid  = array_values(array_filter($prefixes, fn (string $p) => ! UrlGuard::isValidNat64Prefix($p)));
-        if ($invalid !== []) {
-            $this->flash->failure(t('Not a NAT64 prefix (an IPv6 network of length 32, 40, 48, 56, 64 or 96): %s', implode(', ', $invalid)));
-            return null;
+        if (! is_string($postedPrefixes) || $invalid !== []) {
+            $errors['nat64_prefixes'] = $invalid === []
+                ? t('Enter one NAT64 prefix per line.')
+                : t('Not a NAT64 prefix (an IPv6 network of length 32, 40, 48, 56, 64 or 96): %s', implode(', ', $invalid));
         }
 
         return [
             UrlGuard::ALLOWED_HOSTS_KEY => implode("\n", $hosts),
-            UrlGuard::ALLOW_PRIVATE_KEY => ! empty($values['allow_private']) ? '1' : '0',
+            UrlGuard::ALLOW_PRIVATE_KEY => ($values['allow_private'] ?? null) === '1' ? '1' : '0',
             UrlGuard::NAT64_PREFIXES_KEY => implode("\n", $prefixes),
         ];
     }
 
     /** Check plugin, feature and profile options before changing anything. */
-    private function routingSettings(array $values): ?array
+    private function routingSettings(array $values, array &$errors): array
     {
         $registry = new ProviderRegistry($this->container);
         $routing = new ModelRouting($this->container);
@@ -207,17 +229,13 @@ class AiConnectorSettingsController extends BaseController
         $ids = array_column($profiles, 'id');
 
         // One feature list and one validation for the whole save.
-        [$errors, $clean] = $routing->validate($values, $registry->features(), $ids);
+        [$routingErrors, $clean] = $routing->validate($values, $registry->features(), $ids);
+        $errors += $routingErrors;
         $available = is_array($values['available'] ?? null) ? $values['available'] : [];
         foreach (array_keys($available) as $id) {
             if (! in_array((string) $id, $ids, true)) {
                 $errors['available.' . $id] = t('A profile marked available no longer exists.');
             }
-        }
-
-        if ($errors !== []) {
-            $this->flash->failure(t('Model routing not saved.') . ' ' . implode(' ', $errors));
-            return null;
         }
 
         foreach ($profiles as $i => $p) {
@@ -243,14 +261,9 @@ class AiConnectorSettingsController extends BaseController
         return $out;
     }
 
-    private function saveLimits(array $values): bool
+    private function saveLimits(array $values): array
     {
-        $errors = (new AiQuota($this->container))->save($values);
-        if ($errors !== []) {
-            $this->flash->failure(t('AI limits not saved.') . ' ' . implode(' ', $errors));
-            return false;
-        }
-        return true;
+        return (new AiQuota($this->container))->save($values);
     }
 
     public function retiredSettingsAction(): void
@@ -354,6 +367,28 @@ class AiConnectorSettingsController extends BaseController
             $this->checkReusableGETCSRFParam();
         }
 
+        $this->response->json($this->connectionResult());
+    }
+
+    /** Core form fallback for Test when Harbor is absent. */
+    public function testProfile(): void
+    {
+        if (! $this->userSession->isAdmin() || ! $this->request->isPost()) {
+            throw new AccessForbiddenException();
+        }
+        $this->checkCSRFForm();
+        $result = $this->connectionResult();
+        if ($result['ok']) {
+            $this->flash->success($result['message']);
+        } else {
+            $this->flash->failure($result['message']);
+        }
+        $this->redirectToShow();
+    }
+
+    /** @return array{ok: bool, message: string} */
+    private function connectionResult(): array
+    {
         $profileId = $this->request->getStringParam('profile', '');
         $prompt = 'Reply with ok=true to confirm the connection works.';
 
@@ -370,24 +405,23 @@ class AiConnectorSettingsController extends BaseController
             // A test is a real provider request: it counts against the admin's own AI limits.
             $refusal = (new AiQuota($this->container))->consume((int) $this->userSession->getId(), 'aiconnector.test_connection', [$prompt, $schema]);
             if ($refusal !== null) {
-                $this->response->json(['ok' => false, 'message' => $refusal]);
-                return;
+                return ['ok' => false, 'message' => $refusal];
             }
             $registry->structured(
                 [['role' => 'user', 'content' => $prompt]],
                 $schema,
                 $profileId !== '' ? $profileId : null
             );
-            $this->response->json(['ok' => true, 'message' => t('Connection successful.')]);
+            return ['ok' => true, 'message' => t('Connection successful.')];
         } catch (UnsafeUrlException $e) {
             // The guard's own message names only the host and the reason.
             $this->logger->error(sprintf('[AiConnector] Test connection refused by the URL guard: %s', $e->reason));
-            $this->response->json(['ok' => false, 'message' => $e->getMessage()]);
+            return ['ok' => false, 'message' => $e->getMessage()];
         } catch (\Throwable $e) {
             // Provider errors can carry upstream response text: log the class
             // and code only, and give the browser a generic message.
             $this->logger->error(sprintf('[AiConnector] Test connection failed: %s (code %s)', get_class($e), (string) $e->getCode()));
-            $this->response->json(['ok' => false, 'message' => t('Connection failed. Check the profile settings; details are in the server log.')]);
+            return ['ok' => false, 'message' => t('Connection failed. Check the profile settings and see the server log for details.')];
         }
     }
 

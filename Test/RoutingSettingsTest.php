@@ -151,7 +151,7 @@ class RoutingSettingsTest extends Base
         $controller = file_get_contents(dirname(__DIR__).'/Controller/AiConnectorSettingsController.php');
         $this->assertStringContainsString("'routing_broken'", $controller);
         $template = file_get_contents(dirname(__DIR__).'/Template/config/settings.php');
-        foreach (["'saveSettings'", "t('Model routing')", "t('Available to users')", "t('Lock')"] as $needle) {
+        foreach (["'saveSettings'", "t('Model routing')", "t('Available to users')", "t('Lock %s'"] as $needle) {
             $this->assertStringContainsString($needle, $template);
         }
     }

@@ -34,10 +34,14 @@ class Plugin extends Base
             'template' => 'AiConnector:config/sidebar',
         ]);
 
-        // ── External JS (CSP-safe: Test Connection + provider→model auto-fill) ─
+        // ── External JS (CSP-safe: provider-to-model auto-fill) ─
         $this->hook->on('template:layout:js', [
             'template' => 'plugins/AiConnector/Assets/js/ai-connector.js',
         ]);
+
+        $this->hook->on('kit:modules', static fn (string $controller, ?string $plugin): array =>
+            $controller === 'AiConnectorSettingsController' && $plugin === 'AiConnector' ? ['settings'] : []
+        );
 
         // ── Settings routes ───────────────────────────────────────────────────
         $settingsRoutes = [
@@ -47,6 +51,7 @@ class Plugin extends Base
             'delete' => 'delete',
             'default' => 'setDefault',
             'test' => 'testConnection',
+            'test-profile' => 'testProfile',
             'security' => 'retiredSettingsAction',
             'limits' => 'retiredSettingsAction',
             'routing' => 'retiredSettingsAction',

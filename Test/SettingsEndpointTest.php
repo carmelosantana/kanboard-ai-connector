@@ -127,6 +127,15 @@ class SettingsEndpointTest extends Base
         $this->assertTrue($profile['available']);
     }
 
+    public function testAStoredKeyCanBeRemovedFromTheProfileEditor(): void
+    {
+        $this->seedProfile('openai', '');
+        $this->save(['provider' => 'openai', 'base_url' => '', 'api_key_remove' => '1']);
+
+        $this->assertSame('', $this->storedKey());
+        $this->assertSame('p1', (new ProviderRegistry($this->container))->getDefaultProfileId());
+    }
+
     public function testChangingTheBaseUrlHostClearsTheStoredKey(): void
     {
         $this->seedProfile('openai', 'https://api.openai.com/v1');
@@ -396,6 +405,16 @@ class SettingsEndpointTest extends Base
             return true;
         }));
         (new AiConnectorSettingsController($this->container))->confirmRemove();
+    }
+
+    public function testTheCoreTestFormReportsFailureAndRedirects(): void
+    {
+        $this->stubAdmin([], ['profile' => 'no-such-profile-xyz']);
+        $this->container['response']->expects($this->once())->method('redirect');
+        $this->container['response']->expects($this->never())->method('json');
+        (new AiConnectorSettingsController($this->container))->testProfile();
+
+        $this->assertStringContainsString('Connection failed', $this->flashes['failure']);
     }
 
     public function testTestConnectionReturnsAGenericError(): void

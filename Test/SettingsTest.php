@@ -292,16 +292,6 @@ class SettingsTest extends Base
             'testConnection() must not echo the raw model output');
     }
 
-    public function testSettingsTemplatePassesCsrfTokenToTestConnection(): void
-    {
-        $template   = file_get_contents(dirname(__DIR__) . '/Template/config/settings.php');
-        $controller = file_get_contents(dirname(__DIR__) . '/Controller/AiConnectorSettingsController.php');
-        $this->assertStringContainsString('csrf_token', $template);
-        $this->assertStringContainsString('$ai_test_csrf', $template);
-        $this->assertStringNotContainsString('$this->token', $template);
-        $this->assertStringContainsString('getReusableCSRFToken', $controller);
-    }
-
     public function testTestConnectionAssetExists(): void
     {
         $this->assertFileExists(dirname(__DIR__) . '/Assets/js/ai-connector.js');
