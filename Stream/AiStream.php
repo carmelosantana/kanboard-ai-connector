@@ -148,8 +148,13 @@ class AiStream extends Base
         } catch (\Throwable $e) {
             return $this->refuse('setup_failed', $userId, $feature, self::shortClass($e));
         }
-        // A profile-store failure here is an outage (unavailable), not a setup failure.
-        $emitter = $registry->usageEmitter($profileId, $attribution);
+        // Accounting never fails an AI call: without an emitter the stream runs unrecorded.
+        try {
+            $emitter = $registry->usageEmitter($profileId, $attribution);
+        } catch (\Throwable $e) {
+            ProviderRegistry::logListenerFailure($this->container, $e);
+            $emitter = null;
+        }
 
         if ($request->cancel?->isCancelled()) {
             return $this->refuse('cancelled', $userId, $feature);
@@ -201,7 +206,7 @@ class AiStream extends Base
      *
      * @return \Generator<int, object>
      */
-    private function stream(object $provider, AiRequest $request, string $model, int $userId, float $deadline, UsageEmitter $emitter): \Generator
+    private function stream(object $provider, AiRequest $request, string $model, int $userId, float $deadline, ?UsageEmitter $emitter): \Generator
     {
         $started = ($this->clock)();
         $messages = MessageMapper::toPhpAgents($request->messages);
@@ -212,6 +217,7 @@ class AiStream extends Base
             onDroppedTool: fn (int $index) => $this->logDroppedTool($userId, $request->feature, $index),
             prepare: fn (object $provider, bool $structured): object => $this->blockingProvider($provider, $structured, $deadline, $request, $userId),
             forward: $emitter,
+            onListenerFailure: fn (\Throwable $e) => ProviderRegistry::logListenerFailure($this->container, $e),
         );
 
         // A schema request streams when the provider streams structured output (php-agents 0.21);

@@ -482,9 +482,18 @@ $result = $registry->structured($messages, $schema);
 
 All keys are optional. `plugin` is used only when `feature` is not a registered feature;
 `user_id` defaults to the session user; `context` (category => estimated tokens, at most 16
-short lowercase names) goes on the first request only. A usage event that fails to build or
-dispatch is logged by exception class and never fails the AI call. `AiStream` attributes its
-streams by itself.
+short lowercase names, up to 10,000,000 tokens each) goes on the first request only. A usage
+listener that cannot be built or attached, or an event that fails to dispatch, is logged by
+exception class and never fails the AI call. `AiStream` attributes its streams by itself.
+
+The provider's own strings are held to identifier shapes: `model` and `requested_model` (up to
+191 characters) become `''`, and `request_id` and `response_id` (up to 128) become `null`, when
+they carry anything else, such as spaces or control characters; `operation` is one of `chat`,
+`stream`, `structured`, `structured_stream`, else `other`.
+
+Attribution is the calling plugin's claim, checked for shape only. Plugins run inside Kanboard
+with its full access, so a subscriber may report and total these values but should not grant
+access or take security decisions on them.
 
 ## ModelCatalog API (v1.1.0+)
 

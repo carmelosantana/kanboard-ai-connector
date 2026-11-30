@@ -27,6 +27,17 @@ final class UsageEmitter implements UsageListener
     /** Context category names (instructions, sources_cap, …) and how many a report may carry. */
     private const CONTEXT_KEY_PATTERN = '/^[a-z][a-z0-9_]{0,31}\z/';
     private const CONTEXT_MAX = 16;
+    /** Estimated tokens one context category may claim; a larger count is dropped. */
+    private const CONTEXT_TOKENS_MAX = 10_000_000;
+
+    /**
+     * The provider (or a hostile OpenAI-compatible endpoint) controls the returned model, the ids
+     * and, through options, the operation: each is held to a short identifier shape, so no prose,
+     * whitespace or control character can travel in the payload.
+     */
+    private const OPERATIONS = ['chat', 'stream', 'structured', 'structured_stream'];
+    private const MODEL_PATTERN = '/^[A-Za-z0-9][A-Za-z0-9._:\/@+-]{0,190}\z/';
+    private const ID_PATTERN = '/^[A-Za-z0-9][A-Za-z0-9._:\/+=-]{0,127}\z/';
 
     /** The attribution part of the payload, resolved on the first report. */
     private ?array $resolved = null;
@@ -53,12 +64,12 @@ final class UsageEmitter implements UsageListener
                 'profile_id' => $this->profileId,
                 'provider_type' => $this->providerType,
                 'base_url' => $this->baseUrl,
-                'requested_model' => $report->requestedModel,
-                'model' => $report->model,
-                'operation' => $report->operation,
+                'requested_model' => self::matching($report->requestedModel, self::MODEL_PATTERN) ?? '',
+                'model' => self::matching($report->model, self::MODEL_PATTERN) ?? '',
+                'operation' => in_array($report->operation, self::OPERATIONS, true) ? $report->operation : 'other',
                 'feature' => $this->resolved['feature'],
-                'request_id' => $report->requestId,
-                'response_id' => $report->responseId,
+                'request_id' => self::matching($report->requestId, self::ID_PATTERN),
+                'response_id' => self::matching($report->responseId, self::ID_PATTERN),
                 'duration_ms' => $report->durationMs,
                 'failed' => $report->failed,
                 'input' => $usage?->promptTokens,
@@ -110,6 +121,12 @@ final class UsageEmitter implements UsageListener
         ];
     }
 
+    /** $value when it matches $pattern, else null. */
+    private static function matching(?string $value, string $pattern): ?string
+    {
+        return $value !== null && preg_match($pattern, $value) === 1 ? $value : null;
+    }
+
     /** A positive integer id (an int or a digit string), else null. */
     private static function id(mixed $value): ?int
     {
@@ -119,7 +136,7 @@ final class UsageEmitter implements UsageListener
 
     /**
      * Category => estimated tokens: the first CONTEXT_MAX entries whose key is a short category
-     * name (CONTEXT_KEY_PATTERN) and whose value is a non-negative int. Anything else is dropped,
+     * name (CONTEXT_KEY_PATTERN) and whose value is an int from 0 to CONTEXT_TOKENS_MAX. Anything else is dropped,
      * so message text can never become a key.
      *
      * @return array<string, int>
@@ -134,7 +151,7 @@ final class UsageEmitter implements UsageListener
             if (count($out) === self::CONTEXT_MAX) {
                 break;
             }
-            if (is_string($category) && preg_match(self::CONTEXT_KEY_PATTERN, $category) === 1 && is_int($tokens) && $tokens >= 0) {
+            if (is_string($category) && preg_match(self::CONTEXT_KEY_PATTERN, $category) === 1 && is_int($tokens) && $tokens >= 0 && $tokens <= self::CONTEXT_TOKENS_MAX) {
                 $out[$category] = $tokens;
             }
         }

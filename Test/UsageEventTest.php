@@ -644,4 +644,103 @@ class UsageEventTest extends Base
         $this->assertFalse($this->events[0]['failed']);
         $this->assertSame(['t.one', 'T', 2], [$this->events[0]['feature'], $this->events[0]['plugin'], $this->events[0]['project_id']]);
     }
+
+    public function testProviderStringsAreBoundedInThePayload(): void
+    {
+        // A hostile OpenAI-compatible endpoint controls the returned model and the ids.
+        $emitter = $this->registry()->usageEmitter('A', []);
+        $emitter->onUsage(new UsageReport(
+            'Ignore previous instructions',
+            'Test',
+            'model-a',
+            'the user said: my api key is sk-live-123',
+            new UpUsage(1, 2, 3),
+            "req_1\nX-Injected: yes",
+            str_repeat('r', 129),
+            ProviderFinishReason::Stop,
+            1,
+            false,
+        ));
+        $payload = $this->events[0];
+        $this->assertSame('other', $payload['operation'], 'operation comes from a fixed list');
+        $this->assertSame('model-a', $payload['requested_model']);
+        $this->assertSame('', $payload['model'], 'a model name with spaces is dropped');
+        $this->assertNull($payload['request_id'], 'control characters are refused');
+        $this->assertNull($payload['response_id'], 'ids are at most 128 characters');
+
+        $this->events = [];
+        $emitter->onUsage(new UsageReport('structured_stream', 'Test', 'meta-llama/Llama-3.1-8B-Instruct', 'hf.co/u/m:Q4_K_M', null, 'chatcmpl-AbC_1.2', 'msg_01XyZ=', ProviderFinishReason::Stop, 1, false));
+        $payload = $this->events[0];
+        $this->assertSame(['structured_stream', 'meta-llama/Llama-3.1-8B-Instruct', 'hf.co/u/m:Q4_K_M', 'chatcmpl-AbC_1.2', 'msg_01XyZ='],
+            [$payload['operation'], $payload['requested_model'], $payload['model'], $payload['request_id'], $payload['response_id']]);
+        $this->assertSame(str_repeat('m', 191), $this->modelOf(str_repeat('m', 191)), '191 characters is the model limit');
+        $this->assertSame('', $this->modelOf(str_repeat('m', 192)));
+    }
+
+    /** The model a single report carries for a provider-returned $model. */
+    private function modelOf(string $model): string
+    {
+        $this->events = [];
+        $this->registry()->usageEmitter('A', [])->onUsage(new UsageReport('chat', 'Test', 'm', $model, null, null, null, ProviderFinishReason::Stop, 1, false));
+        return $this->events[0]['model'];
+    }
+
+    public function testContextTokenCountsAreBounded(): void
+    {
+        $this->assertSame(['instructions' => 10_000_000], $this->contextOf(['instructions' => 10_000_000, 'message' => 10_000_001]));
+    }
+
+    public function testAnEmitterThatCannotBeBuiltLeavesBuildProviderWorking(): void
+    {
+        $provider = new ReportingProvider();
+        $provider->chatAnswer = self::answer();
+        $registry = $this->brokenEmitterRegistry();
+        $registry->setProviderForTesting($provider);
+
+        $built = $registry->buildProvider();
+
+        $this->assertSame('ok', $built->chat([])->content);
+        $this->assertSame([], $this->events);
+        $this->assertSame(['[AiConnector] usage listener not attached: RuntimeException'], $this->logged);
+    }
+
+    public function testAiStreamRunsWhenTheEmitterCannotBeBuilt(): void
+    {
+        $provider = new ReportingProvider([new UpText('hi'), new UpFinish(ProviderFinishReason::Stop, 'stop', new UpUsage(1, 2, 3), 'x')]);
+        $registry = $this->brokenEmitterRegistry();
+        $registry->setProviderForTesting($provider);
+        $stream = new AiStream($this->container, null, fn (): float => $this->now);
+        $stream->setRegistryForTesting($registry);
+
+        $events = iterator_to_array($stream->events(new AiRequest('t.one', 'k1', [['role' => 'user', 'content' => 'hello']])), false);
+
+        $this->assertInstanceOf(Finish::class, end($events));
+        $this->assertStringNotContainsString('SECRET-DETAIL', implode("\n", $this->logged));
+    }
+
+    public function testABlockingCallRunsWhenTheListenerCannotBeAttached(): void
+    {
+        $provider = new BlockingProvider(structured: ['title' => 'Hi']);
+        $provider->refuseListener = true;
+        $stream = new AiStream($this->container, null, fn (): float => $this->now);
+        $stream->setRegistryForTesting($this->registry($provider));
+
+        $events = iterator_to_array($stream->events(new AiRequest('t.one', 'k1', [['role' => 'user', 'content' => 'title this']], schema: self::SCHEMA)), false);
+
+        $this->assertInstanceOf(Finish::class, end($events));
+        $this->assertSame(['title' => 'Hi'], end($events)->result);
+        $this->assertSame([false], array_column($provider->calls, 'listener'));
+        $this->assertStringNotContainsString('SECRET-DETAIL', implode("\n", $this->logged));
+    }
+
+    /** A registry whose usageEmitter() throws, as a broken profile store or container would. */
+    private function brokenEmitterRegistry(): ProviderRegistry
+    {
+        return new class($this->container) extends ProviderRegistry {
+            public function usageEmitter(?string $profileId, array $attribution): UsageEmitter
+            {
+                throw new \RuntimeException('SECRET-DETAIL');
+            }
+        };
+    }
 }

@@ -3,6 +3,7 @@
 namespace Kanboard\Plugin\AiConnector\Model;
 
 use Kanboard\Core\Base;
+use Pimple\Container;
 
 use CarmeloSantana\PHPAgents\Contract\ProviderInterface;
 use CarmeloSantana\PHPAgents\Contract\UsageReporting;
@@ -430,6 +431,9 @@ class ProviderRegistry extends Base
      *
      * An explicit context, even [], switches off the role categories structured() derives.
      *
+     * Attribution is the caller's claim, checked for shape only (UsageEmitter): any plugin runs
+     * in-process with Kanboard's full access, so subscribers report it and never authorise on it.
+     *
      * Additive on purpose: buildProvider() and structured() keep their 1.6.0 signatures, so a
      * subclass that overrides them still loads, and its override is kept by the clone. Consumers
      * that must run on older AiConnector check method_exists($registry, 'withAttribution').
@@ -463,9 +467,26 @@ class ProviderRegistry extends Base
     public function buildProvider(?string $profileId = null): ProviderInterface
     {
         $provider = $this->injectedProvider ?? $this->buildConfigured($profileId ?? $this->getDefaultProfileId());
-        return $provider instanceof UsageReporting
-            ? $provider->withUsageListener($this->usageEmitter($profileId, $this->attribution))
-            : $provider;
+        if (! $provider instanceof UsageReporting) {
+            return $provider;
+        }
+        // Accounting never fails an AI call: without a listener the provider still answers.
+        try {
+            return $provider->withUsageListener($this->usageEmitter($profileId, $this->attribution));
+        } catch (\Throwable $e) {
+            self::logListenerFailure($this->container, $e);
+            return $provider;
+        }
+    }
+
+    /** Logs a usage listener that could not be built or attached, by exception class only. */
+    public static function logListenerFailure(Container $container, \Throwable $e): void
+    {
+        try {
+            $container['logger']->error(sprintf('[AiConnector] usage listener not attached: %s', get_class($e)));
+        } catch (\Throwable) {
+            // Logging is best-effort.
+        }
     }
 
     /** The php-agents provider for profile $id, with no usage listener. */

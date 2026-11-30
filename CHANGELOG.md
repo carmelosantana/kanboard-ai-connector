@@ -10,7 +10,9 @@ All notable changes to AiConnector will be documented here.
 - `structured()` reports role context categories for its request unless the caller passes its own `context`. `AiStream` attributes every stream to its feature, project and user with no change in the host.
 
 ### Notes
-- Accounting never fails an AI call: an error while building or dispatching a usage event, a subscriber's included, is caught and logged by exception class only.
+- Accounting never fails an AI call: a usage listener that cannot be built or attached, or an event that fails to dispatch (a subscriber's error included), is logged by exception class only and the call goes on.
+- The provider's own strings are held to identifier shapes before they enter the event: the model names (up to 191 characters) and the request and response ids (up to 128) are dropped when they carry spaces, control characters or anything else, and the operation is one of a fixed list. A context category may claim at most 10,000,000 tokens.
+- Attribution is the calling plugin's claim, checked for shape only; subscribers report it and should not take access decisions on it.
 
 ## 1.6.2 — 2026-11-29
 

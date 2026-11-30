@@ -46,6 +46,9 @@ final class BlockingCall
     /** @var \Closure(ProviderInterface, bool): (ProviderInterface|Error) limits for one call (bool: structured), or the Error that replaces it */
     private \Closure $prepare;
 
+    /** @var \Closure(\Throwable): void told when a usage listener cannot be attached; the call goes on without it */
+    private \Closure $onListenerFailure;
+
     public function __construct(
         private string $model,
         ?\Closure $onException = null,
@@ -53,7 +56,9 @@ final class BlockingCall
         ?\Closure $onDroppedTool = null,
         ?\Closure $prepare = null,
         private ?UsageListener $forward = null,
+        ?\Closure $onListenerFailure = null,
     ) {
+        $this->onListenerFailure = $onListenerFailure ?? static function (\Throwable $e): void {};
         $this->onException = $onException ?? fn (\Throwable $e): Error => EventMapper::exception($e);
         $this->onFinishError = $onFinishError ?? static function (string $detail): void {};
         $this->onDroppedTool = $onDroppedTool ?? static function (int $index): void {};
@@ -224,7 +229,16 @@ final class BlockingCall
         if ($this->forward !== null) {
             $listener = new CompositeUsageListener($this->forward, $listener);
         }
-        return $provider instanceof UsageReporting ? $provider->withUsageListener($listener) : $provider;
+        if (! $provider instanceof UsageReporting) {
+            return $provider;
+        }
+        // Accounting never fails an AI call: without the listener, usage falls back to the Response's.
+        try {
+            return $provider->withUsageListener($listener);
+        } catch (\Throwable $e) {
+            ($this->onListenerFailure)($e);
+            return $provider;
+        }
     }
 
     /** The listener's report wins; else the Response's usage. */

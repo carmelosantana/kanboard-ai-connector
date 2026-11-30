@@ -35,8 +35,14 @@ final class BlockingProvider implements ProviderInterface, UsageReporting
         $this->shared = ['calls' => &$this->calls];
     }
 
+    /** When set, withUsageListener() throws, as a provider that cannot take a listener would. */
+    public bool $refuseListener = false;
+
     public function withUsageListener(UsageListener $listener): static
     {
+        if ($this->refuseListener) {
+            throw new \RuntimeException('listener refused: SECRET-DETAIL');
+        }
         $clone = clone $this;
         $clone->listener = $listener;
         return $clone;
