@@ -2,6 +2,23 @@
 
 All notable changes to AiConnector will be documented here.
 
+## 1.6.2 — 2026-11-29
+
+### Security
+- NAT64 addresses are judged by the IPv4 address they carry, for the well-known `64:ff9b::/96`, the local-use `64:ff9b:1::/48` (every layout it may use, unless one is listed) and any prefix in the new setting below. A NAT64 prefix only tightens the check: the IPv6 address's own class still applies.
+
+### Added
+- **NAT64 prefixes** in Settings → AI Connector → Network Security: the IPv6 prefixes (lengths 32, 40, 48, 56, 64, 96) your network's NAT64 translator uses. Empty by default.
+- An allowed IPv4 address also allows its NAT64 address as an IP-literal host.
+
+## 1.6.1 — 2026-11-28
+
+### Security
+- Hardened the provider URL guard. A host with a trailing dot (`https://api.example.com./v1`) is now refused; a base URL saved that way shows the invalid-URL error until it is re-saved without the dot.
+- More IPv6 forms that carry or translate to internal IPv4 addresses are recognised and refused (SIIT, local-use NAT64, site-local).
+- Provider requests no longer use an environment proxy (`https_proxy`, `all_proxy`). Callers can no longer override the address pin, the redirect limit or the proxy setting.
+- The DNS test seam does nothing outside the test suite.
+
 ## 1.6.0 — 2026-11-27
 
 ### Added

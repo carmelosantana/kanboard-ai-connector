@@ -92,6 +92,12 @@ checked when saved and again before every request, after DNS resolution:
   `169.254.169.254`; `fe80::/10`; `fd00:ec2::254`; `100.100.100.200`), multicast,
   reserved ranges, IPv4-mapped / NAT64 / 6to4 forms of those, and numeric
   shorthand hosts such as `2130706433`.
+- **NAT64**: an address under `64:ff9b::/96` or the local-use `64:ff9b:1::/48` is
+  also judged by the IPv4 address it carries. If your network runs NAT64 on its
+  own prefix, list it under **NAT64 prefixes** (lengths 32, 40, 48, 56, 64 or 96);
+  listing a prefix inside `64:ff9b:1::/48` sets its layout. A listed prefix can
+  only tighten the check, never loosen it. An IP-literal host under a NAT64
+  prefix matches the allowed hosts through its IPv4 address.
 - The HTTP client is pinned to the checked address and does not follow redirects.
 
 Anthropic, Grok, Gemini and Mistral call fixed vendor hosts and ignore the base URL.
