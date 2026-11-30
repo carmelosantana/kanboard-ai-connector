@@ -2,6 +2,14 @@
 
 All notable changes to AiConnector will be documented here.
 
+## 1.8.0 — 2026-11-30
+
+### Changed
+- **One AI settings page.** Network, routing and limits are saved together with one save bar, laid out with Harbor's settings kit when Harbor is installed. A rejected save keeps your pending edits next to the errors.
+- **Stored keys.** The provider key field follows the kit's secret pattern: a blank field keeps the stored key, Replace sets a new one, and Remove clears it. Asking for a new key and Remove at once is refused with a field error.
+- **Remove asks first.** Removing a profile opens a confirm dialog and is checked on the server.
+- Connection tests use POST with CSRF only. Recommends Harbor 2.3.0.
+
 ## 1.7.0 — 2026-11-30
 
 ### Added

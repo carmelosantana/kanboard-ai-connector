@@ -1,10 +1,13 @@
 {
     "name": "AiConnector",
     "description": "Universal multi-provider AI backend (php-agents) with provider profiles, model context-window discovery, and a shared PHP API.",
-    "version": "1.7.0",
+    "version": "1.8.0",
     "author": "Carmelo Santana",
     "homepage": "https://github.com/carmelosantana/kanboard-ai-connector",
     "license": "MIT",
     "kanboard_version": ">=1.2.47",
-    "php_version": ">=8.4"
+    "php_version": ">=8.4",
+    "recommends": [
+        { "plugin": "Harbor", "min_version": "2.3.0", "reason": "lays out the AI settings page with the settings kit" }
+    ]
 }
