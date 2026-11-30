@@ -157,7 +157,7 @@ final class SettingsContractTest extends Base
         $this->assertNotNull($entry);
         $this->assertNotNull($entry->querySelector('input[type="password"][name="api_key"][value=""]'));
         $this->assertNotNull($entry->querySelector('button[type="button"][data-action="reveal"][aria-controls="ai-api-key"]'));
-        $this->assertFalse($entry->parentElement->isSameNode($secret), 'Harbor CSS collapses direct children even without JavaScript');
+        $this->assertTrue($entry->parentElement->isSameNode($secret), 'Harbor CSS requires the entry to be a direct child of the secret slot');
         $this->assertNull($entry->closest('[hidden], details:not([open])'));
 
         // With no Harbor script, checking the native control submits 1 after the hidden default.

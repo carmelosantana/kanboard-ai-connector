@@ -157,13 +157,10 @@ $limitDetails = [
                                             <button type="button" class="btn" data-action="remove"><?= t('Remove') ?></button>
                                         <?php endif ?>
                                     </div>
-                                    <?php // Harbor CSS hides collapsed direct children even if its script is unavailable. ?>
-                                    <div>
-                                        <div data-part="entry"<?= $edit_key_state === 'stored' ? ' data-collapsed' : '' ?>>
-                                            <input type="password" name="api_key" id="ai-api-key" class="form-text" value=""
-                                                   autocomplete="new-password" <?= $fieldAttributes('ai-api-key', $edit_key_error) ?>>
-                                            <button type="button" class="btn" data-action="reveal" aria-controls="ai-api-key" aria-pressed="false"><?= t('Show') ?></button>
-                                        </div>
+                                    <div data-part="entry"<?= $edit_key_state === 'stored' ? ' data-collapsed' : '' ?>>
+                                        <input type="password" name="api_key" id="ai-api-key" class="form-text" value=""
+                                               autocomplete="new-password" <?= $fieldAttributes('ai-api-key', $edit_key_error) ?>>
+                                        <button type="button" class="btn" data-action="reveal" aria-controls="ai-api-key" aria-pressed="false"><?= t('Show') ?></button>
                                     </div>
                                     <input type="hidden" name="api_key_remove" value="0">
                                     <?php if ($edit_key_state === 'stored'): ?>
