@@ -56,7 +56,8 @@ final class StructuredDecoder
                 return ['invalid_output', [], $content];
             }
         }
-        $json = json_encode($raw);
+        // Zero fractions kept: 1.0 decodes back as a float, not an int.
+        $json = json_encode($raw, JSON_PRESERVE_ZERO_FRACTION);
         if ($json === false) {
             return ['invalid_output', [], ''];
         }

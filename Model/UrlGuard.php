@@ -144,7 +144,7 @@ class UrlGuard
 
     /**
      * A Symfony HTTP client for requests to $url: checked, pinned to the
-     * checked address, redirects off.
+     * checked address, redirects off, and asking for an uncompressed body.
      *
      * @param array<string, mixed> $options extra default options (e.g. timeout)
      * @throws UnsafeUrlException
@@ -152,11 +152,21 @@ class UrlGuard
     public function httpClient(string $url, array $options = []): \Symfony\Contracts\HttpClient\HttpClientInterface
     {
         ['host' => $host, 'ip' => $ip] = $this->check($url);
+        // An uncompressed body only: Symfony then never inflates one, so a response-byte cap
+        // counts the bytes that get decoded, and a gzip body sent anyway fails to decode.
+        $headers = $options['headers'] ?? [];
+        foreach (array_keys($headers) as $name) {
+            if (is_string($name) && strcasecmp($name, 'Accept-Encoding') === 0) {
+                unset($headers[$name]);
+            }
+        }
+        $headers['Accept-Encoding'] = 'identity';
         return \Symfony\Component\HttpClient\HttpClient::create([
             'resolve'       => [$host => $ip],
             'max_redirects' => 0,
             'proxy'         => null,
             'no_proxy'      => '*',
+            'headers'       => $headers,
         ] + $options);
     }
 

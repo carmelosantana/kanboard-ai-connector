@@ -264,6 +264,23 @@ class UrlGuardTest extends Base
         $this->assertSame(7.0, (float) $opts['timeout']);
     }
 
+    /**
+     * The pinned client asks for an uncompressed body, so Symfony never inflates one: the
+     * provider's response-byte cap then counts the bytes that are decoded, and a compressed
+     * body sent anyway reaches the decoder still compressed and fails. Callers cannot turn it off.
+     */
+    public function testHttpClientRefusesCompressedBodies(): void
+    {
+        $this->dns(['api.example.com' => ['93.184.216.34']]);
+        require_once dirname(__DIR__) . '/vendor/autoload.php';
+
+        $client = (new UrlGuard())->httpClient('https://api.example.com/v1', ['headers' => ['Accept-Encoding' => 'gzip', 'X-Keep' => 'y']]);
+        $opts = (new \ReflectionProperty($client, 'defaultOptions'))->getValue($client);
+
+        $this->assertSame(['Accept-Encoding: identity'], $opts['normalized_headers']['accept-encoding'] ?? null);
+        $this->assertSame(['X-Keep: y'], $opts['normalized_headers']['x-keep'] ?? null, 'other caller headers are kept');
+    }
+
     public function testHttpClientRefusesBeforeConnecting(): void
     {
         $this->dns(['evil.example' => ['169.254.169.254']]);

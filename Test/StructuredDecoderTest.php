@@ -143,4 +143,18 @@ class StructuredDecoderTest extends Base
         $this->assertSame(['invalid_output', [], '{}'], StructuredDecoder::document('{}'));
         $this->assertSame(['invalid_output', [], '{"t":'], StructuredDecoder::document('{"t":'));
     }
+
+    /** Numbers keep their PHP type through the canonical re-encode: 1.0 stays a float. */
+    public function testFloatsKeepTheirType(): void
+    {
+        $text = '{"f":1.0,"z":-0.0,"g":2.5,"i":3}';
+        foreach ([$text, $this->response($text), ['f' => 1.0, 'z' => -0.0, 'g' => 2.5, 'i' => 3]] as $raw) {
+            [$outcome, $decoded] = StructuredDecoder::document($raw);
+            $this->assertSame('stop', $outcome);
+            $this->assertSame(1.0, $decoded['f']);
+            $this->assertSame(-0.0, $decoded['z']);
+            $this->assertSame(2.5, $decoded['g']);
+            $this->assertSame(3, $decoded['i']);
+        }
+    }
 }
