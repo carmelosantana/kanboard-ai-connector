@@ -7,6 +7,8 @@ use Pimple\Container;
 
 use CarmeloSantana\PHPAgents\Contract\ProviderInterface;
 use CarmeloSantana\PHPAgents\Contract\UsageReporting;
+use CarmeloSantana\PHPAgents\Provider\AbstractProvider;
+use CarmeloSantana\PHPAgents\Provider\RequestLimits;
 use Kanboard\Plugin\AiConnector\Stream\Internal\MessageMapper;
 use Kanboard\Plugin\AiConnector\Stream\Internal\StructuredDecoder;
 use CarmeloSantana\PHPAgents\Provider\AnthropicProvider;
@@ -554,8 +556,36 @@ class ProviderRegistry extends Base
             $this->attribution = $attribution;
         }
         $mapped   = MessageMapper::toPhpAgents($messages);
-        $raw      = $provider->structured($mapped, $schema);
-        return $this->normalizeStructuredResult($raw);
+        $raw      = self::downloadCapped($provider)->structured($mapped, $schema);
+        [$outcome, $decoded] = StructuredDecoder::document($raw);
+        if ($outcome === 'output_too_large') {
+            $this->logger->info('[AiConnector] structured: output_too_large');
+        }
+        return $decoded;
+    }
+
+    /**
+     * $provider with its download limited to StructuredDecoder::MAX_RESPONSE_BYTES (its own
+     * limit when that is lower), every other limit kept: an oversized body fails in transport
+     * before anything is decoded, as on AiStream's blocking path. A provider that is not an
+     * AbstractProvider takes no limits.
+     */
+    private static function downloadCapped(ProviderInterface $provider): ProviderInterface
+    {
+        if (! $provider instanceof AbstractProvider) {
+            return $provider;
+        }
+        $l = $provider->requestLimits();
+        $cap = StructuredDecoder::MAX_RESPONSE_BYTES;
+        return $provider->withRequestLimits(new RequestLimits(
+            idleTimeout: $l->idleTimeout,
+            maxDuration: $l->maxDuration,
+            maxResponseBytes: $l->maxResponseBytes > 0 ? min($l->maxResponseBytes, $cap) : $cap,
+            maxRedirects: $l->maxRedirects,
+            tickInterval: $l->tickInterval,
+            maxToolArgumentBytes: $l->maxToolArgumentBytes,
+            maxToolArgumentDepth: $l->maxToolArgumentDepth,
+        ));
     }
 
     // ── Private helpers ───────────────────────────────────────────────────────
@@ -602,17 +632,6 @@ class ProviderRegistry extends Base
         } catch (\Throwable) {
             return [];
         }
-    }
-
-    /**
-     * Normalize php-agents structured() return to a decoded PHP array.
-     *  1. array (Anthropic tool_use / OpenAIResponses) → use as-is.
-     *  2. Response (openai/grok/gemini/mistral/ollama) → json_decode(->content).
-     *  3. anything else → [].
-     */
-    private function normalizeStructuredResult(mixed $raw): array
-    {
-        return StructuredDecoder::normalize($raw);
     }
 
     /** '' (use the default), or an absolute http(s) URL with a host and no credentials. */

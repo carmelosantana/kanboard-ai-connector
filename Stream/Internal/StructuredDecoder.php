@@ -30,6 +30,34 @@ final class StructuredDecoder
     }
 
     /**
+     * The one rule for a blocking structured answer (a decoded array, a Response or JSON text):
+     * [outcome, decoded, json]. Text over MAX_BYTES is output_too_large before it is decoded;
+     * a decoded array is encoded once, which is both the size measure and the delta. outcome is
+     * `stop` (decoded is a non-empty array), `invalid_output` or `output_too_large` (decoded
+     * is [] for both). json is the document to show, '' when there is none.
+     *
+     * @return array{0: 'stop'|'invalid_output'|'output_too_large', 1: array, 2: string}
+     */
+    public static function document(mixed $raw): array
+    {
+        if ($raw instanceof Response || is_string($raw)) {
+            $content = $raw instanceof Response ? $raw->content : $raw;
+            if (strlen($content) > self::MAX_BYTES) {
+                return ['output_too_large', [], ''];
+            }
+            $decoded = self::decode($content) ?? [];
+            $json = $decoded !== [] ? (string) json_encode($decoded) : $content;
+        } else {
+            $decoded = self::normalize($raw);
+            $json = is_array($raw) ? (string) json_encode($raw) : '';
+        }
+        if (strlen($json) > self::MAX_BYTES) {
+            return ['output_too_large', [], ''];
+        }
+        return [$decoded !== [] ? 'stop' : 'invalid_output', $decoded, $json];
+    }
+
+    /**
      * array as-is when it passes decode()'s depth rule, else []; php-agents Response -> decoded
      * content (or []); anything else -> [].
      */

@@ -185,31 +185,11 @@ final class BlockingCall
         }
 
         $usageOut = EventMapper::usage(self::usageOf($usage->report, $raw instanceof Response ? $raw->usage : null));
-        if ($raw instanceof Response || is_string($raw)) {
-            // JSON text: the size cap before decoding, then the decoded document re-encoded.
-            $content = $raw instanceof Response ? $raw->content : $raw;
-            if (strlen($content) > StructuredDecoder::MAX_BYTES) {
-                yield new Finish('output_too_large', $this->model, $usageOut, null);
-                return;
-            }
-            $decoded = StructuredDecoder::decode($content) ?? [];
-            $json = $decoded !== [] ? (string) json_encode($decoded) : $content;
-        } else {
-            // An array the provider already decoded (its body was capped in transport): checked
-            // for depth, then encoded once, which is both the size measure and the delta.
-            $decoded = StructuredDecoder::normalize($raw);
-            $json = (string) json_encode($raw);
-        }
-        if (strlen($json) > StructuredDecoder::MAX_BYTES) {
-            yield new Finish('output_too_large', $this->model, $usageOut, null);
-            return;
-        }
+        [$outcome, $decoded, $json] = StructuredDecoder::document($raw);
         if ($json !== '') {
             yield new StructuredDelta($json);
         }
-        yield $decoded !== []
-            ? new Finish('stop', $this->model, $usageOut, $decoded)
-            : new Finish('invalid_output', $this->model, $usageOut, null);
+        yield new Finish($outcome, $this->model, $usageOut, $outcome === 'stop' ? $decoded : null);
     }
 
     /** A UsageListener that keeps the call's report in ->report. */

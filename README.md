@@ -206,7 +206,10 @@ Public methods:
   Anthropic/OpenAI-Responses tool-use, or a `Response` object with a JSON
   `->content` string for OpenAI/Grok/Gemini/Mistral/Ollama) to a single
   decoded PHP array. Consumers never see or import a
-  `CarmeloSantana\PHPAgents\*` class.
+  `CarmeloSantana\PHPAgents\*` class. Since 1.10.1 it applies `AiStream`'s limits:
+  the response download is capped at 1 MiB (a larger body fails in transport, before
+  anything is decoded) and the document at 256 KiB; an oversized document returns `[]`,
+  as invalid output does, and is logged as `output_too_large`.
 
 ### Minimal example
 
