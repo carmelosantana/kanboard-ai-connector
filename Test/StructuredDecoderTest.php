@@ -110,4 +110,37 @@ class StructuredDecoderTest extends Base
         $this->assertSame(['output_too_large', [], ''], StructuredDecoder::document((object) ['t' => str_repeat('x', 300_000)]));
         $this->assertSame(['invalid_output', [], 'Sure'], StructuredDecoder::document($this->response('Sure')));
     }
+
+    /** Text that decodes to a value JSON cannot hold (1e400 is INF) is invalid_output, from a string or a Response. */
+    public function testTextThatDecodesToANonFiniteNumberIsInvalidOutput(): void
+    {
+        foreach (['{"x":1e400}', '{"x":-1e400}', '{"a":{"b":[1e999]}}'] as $text) {
+            $this->assertSame('invalid_output', StructuredDecoder::document($text)[0], $text);
+            $this->assertSame([], StructuredDecoder::document($text)[1]);
+            $this->assertSame('invalid_output', StructuredDecoder::document($this->response($text))[0], $text);
+        }
+    }
+
+    /** Objects inside an array are converted to arrays and held to the same depth rule as text. */
+    public function testObjectsInsideAnArrayAreNormalisedAndDepthChecked(): void
+    {
+        $deep = new \stdClass();
+        $node = $deep;
+        for ($i = 0; $i < 80; $i++) {
+            $node->n = new \stdClass();
+            $node = $node->n;
+        }
+        $this->assertSame('invalid_output', StructuredDecoder::document(['document' => $deep])[0]);
+
+        [$outcome, $decoded] = StructuredDecoder::document(['a' => (object) ['b' => 1]]);
+        $this->assertSame('stop', $outcome);
+        $this->assertSame(['a' => ['b' => 1]], $decoded, 'objects become arrays');
+    }
+
+    /** Empty or undecodable text keeps the provider's text as its delta. */
+    public function testInvalidTextKeepsItsText(): void
+    {
+        $this->assertSame(['invalid_output', [], '{}'], StructuredDecoder::document('{}'));
+        $this->assertSame(['invalid_output', [], '{"t":'], StructuredDecoder::document('{"t":'));
+    }
 }

@@ -31,11 +31,16 @@ final class StructuredDecoder
 
     /**
      * The one rule for a blocking structured answer (a decoded array, a Response or JSON text):
-     * [outcome, decoded, json]. Text over MAX_BYTES is output_too_large before it is decoded;
-     * any other value is encoded once, which is both the size measure and the delta, and one
-     * that cannot be encoded is invalid_output. outcome is
-     * `stop` (decoded is a non-empty array), `invalid_output` or `output_too_large` (decoded
-     * is [] for both). json is the document to show, '' when there is none.
+     * [outcome, decoded, json]. outcome is `stop` (decoded is a non-empty array),
+     * `invalid_output` or `output_too_large` (decoded is [] for both); json is the document to
+     * show, '' when there is none.
+     *
+     * Text over MAX_BYTES is output_too_large before it is decoded; text that does not decode to
+     * a non-empty array is invalid_output and shown as sent. Every value then goes the same way:
+     * encoded once (the size measure and the delta; a value JSON cannot hold, such as INF from
+     * 1e400, invalid UTF-8 or NAN, is invalid_output), held to MAX_BYTES, and decoded again from
+     * that JSON, so the result is plain arrays under decode()'s depth rule, objects included.
+     * Only an array is a document.
      *
      * @return array{0: 'stop'|'invalid_output'|'output_too_large', 1: array, 2: string}
      */
@@ -46,23 +51,19 @@ final class StructuredDecoder
             if (strlen($content) > self::MAX_BYTES) {
                 return ['output_too_large', [], ''];
             }
-            $decoded = self::decode($content) ?? [];
-            $json = $decoded !== [] ? (string) json_encode($decoded) : $content;
-        } else {
-            // Any other value is encoded once: the size measure and the delta. A value that
-            // cannot be encoded (invalid UTF-8, INF, NAN, ...) has no size to check: invalid.
-            $json = json_encode($raw);
-            if ($json === false) {
-                return ['invalid_output', [], ''];
+            $raw = self::decode($content) ?? [];
+            if ($raw === []) {
+                return ['invalid_output', [], $content];
             }
-            if (strlen($json) > self::MAX_BYTES) {
-                return ['output_too_large', [], ''];
-            }
-            $decoded = self::normalize($raw);
+        }
+        $json = json_encode($raw);
+        if ($json === false) {
+            return ['invalid_output', [], ''];
         }
         if (strlen($json) > self::MAX_BYTES) {
             return ['output_too_large', [], ''];
         }
+        $decoded = is_array($raw) ? (self::decode($json) ?? []) : [];
         return [$decoded !== [] ? 'stop' : 'invalid_output', $decoded, $json];
     }
 

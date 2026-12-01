@@ -95,8 +95,16 @@ class ProviderRegistryStructuredCapTest extends Base
         // ~2 MB: the transport stops at 1 MiB, so the call throws instead of decoding. Were the
         // cap ignored, the body would decode and the document cap would return [] instead.
         $document = '{"title":"' . str_repeat('x', 2_000_000) . '"}';
-        $this->expectException(\Throwable::class);
-        $this->structured($build(self::client($format, $document)));
+        try {
+            $this->structured($build(self::client($format, $document)));
+            $this->fail('the 2 MB response was read');
+        } catch (\Symfony\Contracts\HttpClient\Exception\TransportExceptionInterface $e) {
+            $messages = [];
+            for ($c = $e; $c !== null; $c = $c->getPrevious()) {
+                $messages[] = $c->getMessage();
+            }
+            $this->assertStringContainsString('response exceeded ' . StructuredDecoder::MAX_RESPONSE_BYTES . ' bytes', implode(' | ', $messages));
+        }
     }
 
     public function testTheProviderCallIsLimitedToTheDownloadCap(): void
