@@ -40,7 +40,8 @@ class Plugin extends Base
         ]);
 
         $this->hook->on('kit:modules', static fn (string $controller, ?string $plugin): array =>
-            $controller === 'AiConnectorSettingsController' && $plugin === 'AiConnector' ? ['settings'] : []
+            $plugin === 'AiConnector' && in_array($controller, ['AiConnectorSettingsController', 'AiConnectorProjectController'], true)
+                ? ['settings'] : []
         );
 
         // ── Settings routes ───────────────────────────────────────────────────

@@ -8,8 +8,12 @@ use Dom\HTMLDocument;
 use Kanboard\Core\Http\Request;
 use Kanboard\Core\Http\Response;
 use Kanboard\Core\Plugin\Hook;
+use Kanboard\Core\Security\Role;
+use Kanboard\Middleware\ProjectAuthorizationMiddleware;
+use Kanboard\Plugin\AiConnector\Controller\AiConnectorProjectController;
 use Kanboard\Plugin\AiConnector\Controller\AiConnectorSettingsController;
 use Kanboard\Plugin\AiConnector\Model\AiQuota;
+use Kanboard\Plugin\AiConnector\Model\ModelRouting;
 use Kanboard\Plugin\AiConnector\Model\ProviderRegistry;
 use Kanboard\Plugin\AiConnector\Plugin;
 use KanboardTests\units\Base;
@@ -171,6 +175,112 @@ final class SettingsContractTest extends Base
         $this->assertNotNull($flags[1]->closest('details')->querySelector('summary'));
     }
 
+    public function testProjectAiPageRendersTheScopedSettingsContract(): void
+    {
+        $projectId = (int) $this->container['projectModel']->create(['name' => 'Routed project']);
+        $managerId = $this->container['userModel']->create(['username' => 'manager', 'role' => Role::APP_USER]);
+        $this->assertTrue($this->container['projectUserRoleModel']->addUser($projectId, $managerId, Role::PROJECT_MANAGER));
+        $_SESSION['user'] = $this->container['userModel']->getById($managerId);
+        $this->container['configModel']->save([
+            ModelRouting::CONFIG_KEY => json_encode(['features' => ['example.one' => 'p1'], 'locked' => ['example.one']]),
+        ]);
+        $this->container['memoryCache']->flush();
+        $routing = new ModelRouting($this->container);
+        $this->assertSame([], $routing->saveProject($projectId, 'p2', true, ['p1', 'p2']));
+
+        $this->container['request']->setParams([
+            'controller' => 'AiConnectorProjectController', 'action' => 'show',
+            'plugin' => 'AiConnector', 'project_id' => $projectId,
+        ]);
+        $this->container['router']->dispatch();
+        (new ProjectAuthorizationMiddleware($this->container))->execute();
+        (new AiConnectorProjectController($this->container))->show();
+
+        $this->assertSettingsContract($this->html, 'split', '.sidebar-content', 'project');
+        $doc = HTMLDocument::createFromString($this->html, LIBXML_NOERROR);
+        $form = $doc->querySelector('.sidebar-content form[data-settings-form]');
+        $this->assertSame('post', $form->getAttribute('method'));
+        $this->assertStringContainsString('action=saveProject', $form->getAttribute('action'));
+        $this->assertNotNull($form->querySelector('input[name="csrf_token"]'));
+        $this->assertSame('All changes saved', trim($form->querySelector('[data-slot="save-bar"] [data-part="state"]')->textContent));
+        $this->assertSame('Discard', trim($form->querySelector('button[type="reset"][data-action="discard"]')->textContent));
+        $sections = $form->querySelectorAll('section[data-slot="settings-section"]');
+        $this->assertCount(1, $sections);
+        $section = $sections->item(0);
+        $this->assertSame('AI', trim($section->querySelector('h3')->textContent));
+        $this->assertCount(3, $section->querySelectorAll('[data-slot="setting"]'));
+
+        $profile = $section->querySelector('[data-slot="setting"][data-width="md"] [data-part="control"] select[name="ai_profile"]');
+        $this->assertNotNull($profile);
+        $this->assertCount(3, $profile->querySelectorAll('option'));
+        $this->assertNotNull($profile->querySelector('option[value="p1"]'));
+        $this->assertNotNull($profile->querySelector('option[value="p2"][selected]'));
+        $switch = $section->querySelector('[data-slot="setting"][data-kind="toggle"] [data-part="control"] input[name="members_switch"][type="checkbox"][data-slot="switch"][checked]');
+        $this->assertNotNull($switch);
+        foreach ([$profile, $switch] as $field) {
+            $row = $field->closest('[data-slot="setting"]');
+            $this->assertNotNull($row->querySelector('label[for="' . $field->getAttribute('id') . '"]'));
+            $desc = $row->querySelector('[data-part="desc"]');
+            $this->assertSame($desc->getAttribute('id'), $field->getAttribute('aria-describedby'));
+            $error = $row->querySelector('[data-part="error"][hidden]');
+            $this->assertNotNull($error);
+            $this->assertSame('', trim($error->textContent));
+        }
+        $readonly = $section->querySelector('[data-slot="setting"][data-kind="readonly"]');
+        $this->assertNotNull($readonly);
+        $this->assertSame('Locked by an admin', trim($readonly->querySelector('[data-part="label"]')->textContent));
+        $this->assertSame('Example feature', trim($readonly->querySelector('[data-part="control"] ul li')->textContent));
+    }
+
+    private function assertSettingsContract(string $html, string $layout, string $contentSelector, ?string $scope = null): void
+    {
+        $document = \Dom\HTMLDocument::createFromString($html, LIBXML_NOERROR);
+        $content = $document->querySelector($contentSelector);
+        $this->assertNotNull($content);
+        $pages = $content->querySelectorAll('[data-slot="settings-page"]');
+        $this->assertCount(1, $pages);
+        $page = $pages->item(0);
+        $this->assertContains($layout, ['split', 'indexed']);
+        $this->assertSame($layout, $page->getAttribute('data-layout'));
+        if ($scope === null) {
+            $this->assertFalse($page->hasAttribute('data-scope'));
+        } else {
+            $this->assertSame($scope, $page->getAttribute('data-scope'));
+        }
+
+        $forms = $content->querySelectorAll('form[data-settings-form]');
+        $this->assertCount(1, $forms);
+        $form = $forms->item(0);
+        $this->assertTrue($page->contains($form));
+        $bars = $content->querySelectorAll('[data-slot="save-bar"]');
+        $this->assertCount(1, $bars);
+        $bar = $bars->item(0);
+        $this->assertTrue($form->contains($bar));
+        $this->assertTrue($bar->classList->contains('form-actions'));
+        $submit = $bar->querySelector('button[type="submit"]');
+        $this->assertNotNull($submit);
+        $this->assertSame('Save', trim($submit->textContent));
+
+        $settings = $page->querySelectorAll('[data-slot="setting"]');
+        $this->assertGreaterThan(0, $settings->length);
+        foreach ($settings as $setting) {
+            $description = $setting->querySelector('[data-part="desc"].form-help');
+            $this->assertNotNull($description);
+            $this->assertNotSame('', trim($description->textContent));
+            $width = $setting->getAttribute('data-width');
+            $widthOptional = in_array($setting->getAttribute('data-kind'), ['toggle', 'action', 'readonly'], true);
+            if (!$widthOptional || $setting->hasAttribute('data-width')) {
+                $this->assertContains($width, ['xs', 'sm', 'md', 'lg', 'full']);
+            }
+        }
+
+        foreach ($content->querySelectorAll('label[for]') as $label) {
+            $id = $label->getAttribute('for');
+            $this->assertNotNull($document->getElementById($id), 'Missing control for label targeting ' . $id);
+        }
+        $this->assertCount(0, $content->querySelectorAll('[style]'));
+    }
+
     public function testConflictingKeyChangesRenderAFieldErrorWithAnEmptyKey(): void
     {
         $request = $this->createMock(Request::class);
@@ -200,13 +310,19 @@ final class SettingsContractTest extends Base
     public function testOnlyAiConnectorSettingsRequestTheHarborModule(): void
     {
         foreach ([
-            ['AiConnectorSettingsController', 'AiConnector', ['settings']],
-            ['AiConnectorProjectController', 'AiConnector', []],
-            ['AiConnectorSettingsController', 'Other', []],
-            ['AiConnectorSettingsController', null, []],
-        ] as [$controller, $plugin, $expected]) {
+            ['AiConnectorSettingsController', 'show', 'AiConnector', ['settings']],
+            ['AiConnectorProjectController', 'show', 'AiConnector', ['settings']],
+            ['AiConnectorProjectController', 'saveProject', 'AiConnector', ['settings']],
+            ['OtherController', 'show', 'AiConnector', []],
+            ['AiConnectorProjectController', 'show', 'Other', []],
+            ['AiConnectorSettingsController', 'show', 'Other', []],
+            ['ProjectViewController', 'show', '', []],
+        ] as [$controller, $action, $plugin, $expected]) {
+            $this->container['request']->setParams(compact('controller', 'action', 'plugin'));
+            $router = $this->container['router'];
+            $router->dispatch();
             $modules = [];
-            $this->container['hook']->merge('kit:modules', $modules, [$controller, $plugin]);
+            $this->container['hook']->merge('kit:modules', $modules, [$router->getController(), $router->getPlugin() ?: null]);
             $this->assertSame($expected, $modules);
         }
     }

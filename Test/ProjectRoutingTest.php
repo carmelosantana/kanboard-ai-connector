@@ -3,7 +3,10 @@
 require_once 'tests/units/Base.php';
 
 use Kanboard\Core\Controller\AccessForbiddenException;
+use Kanboard\Core\Http\Request;
+use Kanboard\Core\Http\Response;
 use Kanboard\Core\Security\Role;
+use Kanboard\Middleware\ProjectAuthorizationMiddleware;
 use Kanboard\Plugin\AiConnector\Controller\AiConnectorProjectController;
 use Kanboard\Plugin\AiConnector\Model\ModelRouting;
 use Kanboard\Plugin\AiConnector\Model\ProviderRegistry;
@@ -31,6 +34,9 @@ class ProjectRoutingTest extends Base
         ]);
         $this->setting(ModelRouting::CONFIG_KEY, json_encode(['features' => ['t.two' => 'C'], 'locked' => ['t.two']]));
         $this->project = (int) $this->container['projectModel']->create(['name' => 'Routed']);
+        $response = $this->createMock(Response::class);
+        $response->method('html')->willReturnCallback(function ($html) { $this->html[] = $html; });
+        $this->container['response'] = $response;
     }
 
     private function setting(string $option, string $value): void
@@ -41,34 +47,26 @@ class ProjectRoutingTest extends Base
         $this->container['memoryCache']->flush();
     }
 
-    private function stub(array $form = [], bool $csrfValid = true): void
+    private function signInAs(string $projectRole): void
     {
-        $this->container['token'] = $this->getMockBuilder(\Kanboard\Core\Security\Token::class)
-            ->setConstructorArgs([$this->container])->onlyMethods(['validateCSRFToken'])->getMock();
-        $this->container['token']->method('validateCSRFToken')->willReturn($csrfValid);
-
-        $this->container['request'] = $this->getMockBuilder(\Kanboard\Core\Http\Request::class)
-            ->setConstructorArgs([$this->container])->onlyMethods(['getValues', 'getRawValue', 'getIntegerParam'])->getMock();
-        $this->container['request']->method('getValues')->willReturn($form);
-        $this->container['request']->method('getRawValue')->willReturn('dummy-csrf');
-        $this->container['request']->method('getIntegerParam')->willReturnCallback(fn ($name, $default = 0) => $name === 'project_id' ? $this->project : $default);
-
-        $response = $this->getMockBuilder(\Kanboard\Core\Http\Response::class)
-            ->setConstructorArgs([$this->container])->onlyMethods(['redirect', 'html'])->getMock();
-        $response->method('html')->willReturnCallback(function ($html) { $this->html[] = $html; });
-        $this->container['response'] = $response;
+        $userId = $this->container['userModel']->create(['username' => 'project-user', 'role' => Role::APP_USER]);
+        $this->assertTrue($this->container['projectUserRoleModel']->addUser($this->project, $userId, $projectRole));
+        $_SESSION['user'] = $this->container['userModel']->getById($userId);
     }
 
-    private function save(array $form, bool $csrfValid = true): void
+    private function save(array $form, bool $includeCsrf = true): void
     {
-        $this->stub($form, $csrfValid);
-        try {
-            (new AiConnectorProjectController($this->container))->saveProject();
-        } catch (\Throwable $e) {
-            if ($e instanceof AccessForbiddenException) {
-                throw $e;
-            }
+        if ($includeCsrf) {
+            $form['csrf_token'] = $this->container['token']->getCSRFToken();
         }
+        unset($this->container['request']);
+        $this->container['request'] = new Request($this->container, ['REQUEST_METHOD' => 'POST'], [
+            'controller' => 'AiConnectorProjectController', 'action' => 'saveProject',
+            'plugin' => 'AiConnector', 'project_id' => $this->project,
+        ], $form);
+        $this->container['router']->dispatch();
+        (new ProjectAuthorizationMiddleware($this->container))->execute();
+        (new AiConnectorProjectController($this->container))->saveProject();
     }
 
     private function routing(): ModelRouting
@@ -90,20 +88,51 @@ class ProjectRoutingTest extends Base
 
     public function testBadCsrfIsRefused(): void
     {
+        (new Plugin($this->container))->initialize();
+        $this->signInAs(Role::PROJECT_MANAGER);
+        $this->assertSame([], $this->routing()->saveProject($this->project, 'A', true, ['A', 'B']));
         $this->expectException(AccessForbiddenException::class);
-        $this->save(['ai_profile' => 'B', 'members_switch' => '1'], false);
+        try {
+            $this->save(['ai_profile' => 'B'], false);
+        } finally {
+            $this->assertSame('A', $this->routing()->projectProfile($this->project));
+            $this->assertTrue($this->routing()->membersMaySwitch($this->project));
+        }
+    }
+
+    public function testSaveRefusesANonManager(): void
+    {
+        (new Plugin($this->container))->initialize();
+        $this->signInAs(Role::PROJECT_MEMBER);
+        $this->assertSame([], $this->routing()->saveProject($this->project, 'A', false, ['A', 'B']));
+        $this->expectException(AccessForbiddenException::class);
+        try {
+            $this->save(['ai_profile' => 'B', 'members_switch' => '1']);
+        } finally {
+            $this->assertSame('A', $this->routing()->projectProfile($this->project));
+            $this->assertFalse($this->routing()->membersMaySwitch($this->project));
+        }
     }
 
     public function testAValidSaveStoresProfileAndSwitch(): void
     {
+        (new Plugin($this->container))->initialize();
+        $this->signInAs(Role::PROJECT_MANAGER);
         $this->save(['ai_profile' => 'B', 'members_switch' => '1']);
 
         $this->assertSame('B', $this->routing()->projectProfile($this->project));
         $this->assertTrue($this->routing()->membersMaySwitch($this->project));
+
+        $this->save(['ai_profile' => 'B']);
+
+        $this->assertSame('B', $this->routing()->projectProfile($this->project));
+        $this->assertFalse($this->routing()->membersMaySwitch($this->project));
     }
 
     public function testAProfileThatIsNotOfferedIsRefused(): void
     {
+        (new Plugin($this->container))->initialize();
+        $this->signInAs(Role::PROJECT_MANAGER);
         // C exists and is ready but is not available to users.
         $this->save(['ai_profile' => 'C', 'members_switch' => '1']);
 
@@ -113,7 +142,7 @@ class ProjectRoutingTest extends Base
 
     public function testThePageOffersAvailableProfilesAndListsLockedFeatures(): void
     {
-        $this->stub();
+        $this->container['request']->setParams(['project_id' => $this->project]);
         // The project layout renders the header, which needs a signed-in user.
         $_SESSION['user'] = $this->container['userModel']->getById(1);
         (new AiConnectorProjectController($this->container))->show();
