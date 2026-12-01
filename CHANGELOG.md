@@ -2,6 +2,11 @@
 
 All notable changes to AiConnector will be documented here.
 
+## 1.10.1 — 2026-12-01
+
+### Fixed
+- **Blocking `structured()` is capped.** `ProviderRegistry::structured()` now applies the limits AiStream already used: the provider's response download stops at 1 MiB (a larger body fails in transport before anything is decoded) and the document at 256 KiB. An oversized document returns `[]`, as invalid output does, and is logged as `output_too_large` with no document text. Every provider type is covered.
+
 ## 1.10.0 — 2026-12-01
 
 ### Changed
