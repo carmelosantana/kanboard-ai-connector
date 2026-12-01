@@ -2,7 +2,7 @@
 
 All notable changes to AiConnector will be documented here.
 
-## [Unreleased]
+## 1.9.0 — 2026-12-01
 
 ### Changed
 - The project AI settings page uses Harbor's settings layout and save bar when Harbor is installed.
