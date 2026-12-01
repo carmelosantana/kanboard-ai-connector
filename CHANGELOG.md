@@ -2,6 +2,14 @@
 
 All notable changes to AiConnector will be documented here.
 
+## 1.10.0 — 2026-12-01
+
+### Changed
+- **php-agents 0.22.** A streamed structured answer from OpenAI Responses whose document is malformed or nested past 64 levels now ends `Finish(invalid_output)`, as on every other provider; it used to end `Error(provider_error)`. Neither carries a result, and the stream's attempt now closes as `finished` instead of `failed` in that case.
+
+### Notes
+- Documents over 256 KiB still end `Finish(output_too_large)` on every provider. AiConnector does not use php-agents' MCP client or agent loop, so 0.22's MCP list caps and streamed-5xx cancellation change nothing here.
+
 ## 1.9.0 — 2026-12-01
 
 ### Changed
