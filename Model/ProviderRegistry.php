@@ -516,12 +516,12 @@ class ProviderRegistry extends Base
         }
 
         return match ($type) {
-            self::PROVIDER_ANTHROPIC => new AnthropicProvider(model: $model, apiKey: $key),
+            self::PROVIDER_ANTHROPIC => new AnthropicProvider(model: $model, apiKey: $key, httpClient: UrlGuard::fixedHostClient()),
             self::PROVIDER_OPENAI => new OpenAICompatibleProvider(model: $model, baseUrl: $baseUrl, apiKey: $key, httpClient: $client),
             self::PROVIDER_OPENAI_RESPONSES => new OpenAIResponsesProvider(model: $model, baseUrl: $baseUrl, apiKey: $key, httpClient: $client),
-            self::PROVIDER_GROK    => new XAIProvider(model: $model, apiKey: $key),
-            self::PROVIDER_GEMINI  => new GeminiProvider(model: $model, apiKey: $key),
-            self::PROVIDER_MISTRAL => new MistralProvider(model: $model, apiKey: $key),
+            self::PROVIDER_GROK    => new XAIProvider(model: $model, apiKey: $key, httpClient: UrlGuard::fixedHostClient()),
+            self::PROVIDER_GEMINI  => new GeminiProvider(model: $model, apiKey: $key, httpClient: UrlGuard::fixedHostClient()),
+            self::PROVIDER_MISTRAL => new MistralProvider(model: $model, apiKey: $key, httpClient: UrlGuard::fixedHostClient()),
             self::PROVIDER_OLLAMA  => new OllamaProvider(model: $model, baseUrl: $baseUrl, httpClient: $client),
             default => throw new \RuntimeException(sprintf(
                 '[AiConnector] Unsupported provider type "%s". Supported: %s',

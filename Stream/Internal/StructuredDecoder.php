@@ -56,8 +56,9 @@ final class StructuredDecoder
                 return ['invalid_output', [], $content];
             }
         }
-        // Zero fractions kept: 1.0 decodes back as a float, not an int.
-        $json = json_encode($raw, JSON_PRESERVE_ZERO_FRACTION);
+        // Zero fractions kept (1.0 decodes back as a float); unicode and slashes unescaped, so
+        // the size measure is the document as sent, not up to 6x larger.
+        $json = json_encode($raw, JSON_PRESERVE_ZERO_FRACTION | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         if ($json === false) {
             return ['invalid_output', [], ''];
         }

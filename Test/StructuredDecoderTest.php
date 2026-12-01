@@ -157,4 +157,18 @@ class StructuredDecoderTest extends Base
             $this->assertSame(3, $decoded['i']);
         }
     }
+
+    /** The size measure is the document as sent: emoji, accents and slashes are not escaped. */
+    public function testUnicodeAndSlashesAreMeasuredUnescaped(): void
+    {
+        foreach (['emoji' => str_repeat("\u{1F600}", 50_000), 'slash' => str_repeat('/', 200_000), 'accent' => str_repeat('é', 100_000)] as $name => $value) {
+            $text = json_encode(['t' => $value], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            foreach ([$text, ['t' => $value]] as $raw) {
+                [$outcome, $decoded, $json] = StructuredDecoder::document($raw);
+                $this->assertSame('stop', $outcome, $name);
+                $this->assertSame($value, $decoded['t'], $name);
+                $this->assertSame(strlen($text), strlen($json), "$name is measured as sent");
+            }
+        }
+    }
 }

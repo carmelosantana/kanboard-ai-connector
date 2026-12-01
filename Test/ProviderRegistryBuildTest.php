@@ -92,6 +92,22 @@ class ProviderRegistryBuildTest extends Base
         }
     }
 
+    /**
+     * Every provider type gets a client that asks for an uncompressed body, so its 1 MiB
+     * response cap counts the bytes that are decoded (Symfony inflates gzip only when it chose
+     * the Accept-Encoding itself).
+     */
+    public function testEveryProviderTypeAsksForUncompressedBodies(): void
+    {
+        $this->seed(UrlGuard::ALLOW_PRIVATE_KEY, '1');
+        foreach (array_keys(ProviderRegistry::PROVIDERS) as $type) {
+            $provider = $this->seedOne($type, 'm', $type === 'ollama' ? '' : 'k')->buildProvider();
+            $client = (new \ReflectionProperty(\CarmeloSantana\PHPAgents\Provider\AbstractProvider::class, 'httpClient'))->getValue($provider);
+            $opts = (new \ReflectionProperty($client, 'defaultOptions'))->getValue($client);
+            $this->assertSame(['Accept-Encoding: identity'], $opts['normalized_headers']['accept-encoding'] ?? null, "provider type $type");
+        }
+    }
+
     public function testBuildDefaultsToDefaultProfileWhenIdNull(): void
     {
         $r = $this->seedOne(ProviderRegistry::PROVIDER_ANTHROPIC, 'm', 'k');

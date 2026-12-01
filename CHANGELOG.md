@@ -7,7 +7,7 @@ All notable changes to AiConnector will be documented here.
 ### Fixed
 - **Blocking `structured()` is capped.** `ProviderRegistry::structured()` now applies the limits AiStream already used: the provider's response download stops at 1 MiB (a larger body fails in transport before anything is decoded) and the document at 256 KiB. An oversized document returns `[]`, as invalid output does, and is logged as `output_too_large` with no document text. Every provider type is covered.
 - A structured answer that JSON cannot hold (a number like `1e400`, invalid UTF-8) is now invalid output on the blocking paths instead of a result, and objects inside a provider-decoded answer become plain arrays held to the 64-level rule.
-- Profiles with a base URL (OpenAI-compatible, OpenAI Responses, Ollama) ask for uncompressed responses, so the 1 MiB download cap counts the bytes that get decoded; a compressed body sent anyway fails instead of being inflated. Numbers keep their type in structured results (`1.0` stays a float).
+- Every provider type asks for uncompressed responses, so the 1 MiB download cap counts the bytes that get decoded; a compressed body sent anyway fails instead of being inflated. Numbers keep their type in structured results (`1.0` stays a float), and the 256 KiB cap measures a document as sent, so text full of emoji, accents or slashes is not rejected early.
 
 ## 1.10.0 — 2026-12-01
 

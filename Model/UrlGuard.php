@@ -152,8 +152,35 @@ class UrlGuard
     public function httpClient(string $url, array $options = []): \Symfony\Contracts\HttpClient\HttpClientInterface
     {
         ['host' => $host, 'ip' => $ip] = $this->check($url);
-        // An uncompressed body only: Symfony then never inflates one, so a response-byte cap
-        // counts the bytes that get decoded, and a gzip body sent anyway fails to decode.
+        return \Symfony\Component\HttpClient\HttpClient::create([
+            'resolve'       => [$host => $ip],
+            'max_redirects' => 0,
+            'proxy'         => null,
+            'no_proxy'      => '*',
+        ] + self::uncompressed($options));
+    }
+
+    /**
+     * A Symfony HTTP client for a provider's fixed vendor host (no base URL to check or pin)
+     * that, like httpClient(), asks for an uncompressed body.
+     *
+     * @param array<string, mixed> $options extra default options
+     */
+    public static function fixedHostClient(array $options = []): \Symfony\Contracts\HttpClient\HttpClientInterface
+    {
+        return \Symfony\Component\HttpClient\HttpClient::create(self::uncompressed($options));
+    }
+
+    /**
+     * $options with `Accept-Encoding: identity` in place of any the caller set. Symfony inflates
+     * gzip only when it chose the Accept-Encoding itself, so a response-byte cap then counts the
+     * bytes that get decoded, and a compressed body sent anyway fails to decode.
+     *
+     * @param array<string, mixed> $options
+     * @return array<string, mixed>
+     */
+    private static function uncompressed(array $options): array
+    {
         $headers = $options['headers'] ?? [];
         foreach (array_keys($headers) as $name) {
             if (is_string($name) && strcasecmp($name, 'Accept-Encoding') === 0) {
@@ -161,13 +188,7 @@ class UrlGuard
             }
         }
         $headers['Accept-Encoding'] = 'identity';
-        return \Symfony\Component\HttpClient\HttpClient::create([
-            'resolve'       => [$host => $ip],
-            'max_redirects' => 0,
-            'proxy'         => null,
-            'no_proxy'      => '*',
-            'headers'       => $headers,
-        ] + $options);
+        return ['headers' => $headers] + $options;
     }
 
     /**
