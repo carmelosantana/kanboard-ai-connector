@@ -361,6 +361,8 @@ class AiStream extends Base
      * A streamed document's terminal: on the provider's Finish(stop), the buffered fragments
      * decoded by StructuredDecoder (invalid JSON, too deep, or an empty document is
      * invalid_output); any other finish is the stream's terminal for it, with no result.
+     * Every provider ends an undecodable document Stop (OpenAI Responses since php-agents 0.22),
+     * so the decode here is the one place a bad document becomes invalid_output.
      */
     private function documentFinish(UpstreamFinish $finish, string $document, string $model): Finish|Error
     {

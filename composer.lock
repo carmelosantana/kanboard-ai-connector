@@ -4,20 +4,20 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "5bf20622d91312b626b4fc3fe03315cf",
+    "content-hash": "a496ddb1bdc9825ffbf3446692904405",
     "packages": [
         {
             "name": "carmelosantana/php-agents",
-            "version": "v0.21.0",
+            "version": "v0.22.0",
             "source": {
                 "type": "git",
                 "url": "https://github.com/carmelosantana/php-agents.git",
-                "reference": "75f3daf1e06e0fa113959ada011096c495e8530a"
+                "reference": "b84cdb1f4d7be07b518614ee7da57a7d4c22a642"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/carmelosantana/php-agents/zipball/75f3daf1e06e0fa113959ada011096c495e8530a",
-                "reference": "75f3daf1e06e0fa113959ada011096c495e8530a",
+                "url": "https://api.github.com/repos/carmelosantana/php-agents/zipball/b84cdb1f4d7be07b518614ee7da57a7d4c22a642",
+                "reference": "b84cdb1f4d7be07b518614ee7da57a7d4c22a642",
                 "shasum": ""
             },
             "require": {
@@ -62,9 +62,9 @@
             ],
             "support": {
                 "issues": "https://github.com/carmelosantana/php-agents/issues",
-                "source": "https://github.com/carmelosantana/php-agents/tree/v0.21.0"
+                "source": "https://github.com/carmelosantana/php-agents/tree/v0.22.0"
             },
-            "time": "2026-11-27T15:58:36+00:00"
+            "time": "2026-12-01T11:41:04+00:00"
         },
         {
             "name": "symfony/deprecation-contracts",
