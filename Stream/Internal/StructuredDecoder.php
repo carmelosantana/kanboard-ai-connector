@@ -32,7 +32,8 @@ final class StructuredDecoder
     /**
      * The one rule for a blocking structured answer (a decoded array, a Response or JSON text):
      * [outcome, decoded, json]. Text over MAX_BYTES is output_too_large before it is decoded;
-     * a decoded array is encoded once, which is both the size measure and the delta. outcome is
+     * any other value is encoded once, which is both the size measure and the delta, and one
+     * that cannot be encoded is invalid_output. outcome is
      * `stop` (decoded is a non-empty array), `invalid_output` or `output_too_large` (decoded
      * is [] for both). json is the document to show, '' when there is none.
      *
@@ -48,8 +49,16 @@ final class StructuredDecoder
             $decoded = self::decode($content) ?? [];
             $json = $decoded !== [] ? (string) json_encode($decoded) : $content;
         } else {
+            // Any other value is encoded once: the size measure and the delta. A value that
+            // cannot be encoded (invalid UTF-8, INF, NAN, ...) has no size to check: invalid.
+            $json = json_encode($raw);
+            if ($json === false) {
+                return ['invalid_output', [], ''];
+            }
+            if (strlen($json) > self::MAX_BYTES) {
+                return ['output_too_large', [], ''];
+            }
             $decoded = self::normalize($raw);
-            $json = is_array($raw) ? (string) json_encode($raw) : '';
         }
         if (strlen($json) > self::MAX_BYTES) {
             return ['output_too_large', [], ''];

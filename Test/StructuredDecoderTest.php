@@ -80,4 +80,34 @@ class StructuredDecoderTest extends Base
         $this->assertSame([], StructuredDecoder::normalize($this->response('Sure, here you go')));
         $this->assertSame([], StructuredDecoder::normalize(null));
     }
+
+    /** An array that cannot be JSON-encoded is never measured as 0 bytes: invalid_output, whatever its size. */
+    public function testAnUnencodableArrayIsInvalidOutput(): void
+    {
+        foreach ([
+            ['title' => str_repeat("\xff", 300_000)],
+            ['title' => "bad \xff utf-8"],
+            ['n' => INF],
+            ['n' => NAN],
+        ] as $raw) {
+            $this->assertSame(['invalid_output', [], ''], StructuredDecoder::document($raw));
+        }
+    }
+
+    /** A value that is not a document still shows what the provider returned, then invalid_output. */
+    public function testANonDocumentKeepsItsDelta(): void
+    {
+        $this->assertSame(['invalid_output', [], 'null'], StructuredDecoder::document(null));
+        $this->assertSame(['invalid_output', [], '{"a":1}'], StructuredDecoder::document((object) ['a' => 1]));
+        $this->assertSame(['invalid_output', [], '42'], StructuredDecoder::document(42));
+    }
+
+    public function testDocumentOutcomes(): void
+    {
+        $this->assertSame(['stop', ['a' => 1], '{"a":1}'], StructuredDecoder::document(['a' => 1]));
+        $this->assertSame(['stop', ['a' => 1], '{"a":1}'], StructuredDecoder::document('{"a":1}'));
+        $this->assertSame(['output_too_large', [], ''], StructuredDecoder::document(['t' => str_repeat('x', 300_000)]));
+        $this->assertSame(['output_too_large', [], ''], StructuredDecoder::document((object) ['t' => str_repeat('x', 300_000)]));
+        $this->assertSame(['invalid_output', [], 'Sure'], StructuredDecoder::document($this->response('Sure')));
+    }
 }

@@ -90,17 +90,13 @@ class ProviderRegistryStructuredCapTest extends Base
     }
 
     /** @dataProvider providers */
-    public function testAResponseOverTheDownloadCapNeverReachesTheDecoder(string $format, \Closure $build): void
+    public function testAResponseOverTheDownloadCapFailsInTransport(string $format, \Closure $build): void
     {
-        // ~2 MB: the transport stops at 1 MiB, so the call fails instead of decoding.
+        // ~2 MB: the transport stops at 1 MiB, so the call throws instead of decoding. Were the
+        // cap ignored, the body would decode and the document cap would return [] instead.
         $document = '{"title":"' . str_repeat('x', 2_000_000) . '"}';
-        try {
-            $result = $this->structured($build(self::client($format, $document)));
-        } catch (\Throwable $e) {
-            $result = 'threw ' . get_class($e);
-        }
-        $this->assertNotSame(['title' => str_repeat('x', 2_000_000)], $result);
-        $this->assertTrue($result === [] || is_string($result));
+        $this->expectException(\Throwable::class);
+        $this->structured($build(self::client($format, $document)));
     }
 
     public function testTheProviderCallIsLimitedToTheDownloadCap(): void
