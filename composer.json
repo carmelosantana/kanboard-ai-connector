@@ -11,7 +11,7 @@
     ],
     "require": {
         "php": ">=8.4",
-        "carmelosantana/php-agents": "^0.22"
+        "carmelosantana/php-agents": "^0.24"
     },
     "replace": {
         "psr/log": "*",

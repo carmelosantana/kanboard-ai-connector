@@ -35,6 +35,12 @@ use Symfony\Contracts\HttpClient\ResponseInterface;
  * then the parser's: once $idleTimeout seconds (0.0 = none) pass without
  * a chunk it throws symfony's idle-timeout TimeoutException. The
  * response's `max_duration` stays with symfony.
+ *
+ * sawDone() reports whether events() read a complete data: [DONE] line, allowing spaces and
+ * tabs around the marker.
+ * endedCleanly() reports whether iteration ended with an empty line buffer.
+ * heldPayloads() recovers unread payloads from the current chunk up to the first
+ * oversized line or [DONE], without advancing the HTTP stream or yielding events.
  */
 final class SseStreamParser
 {
@@ -45,6 +51,10 @@ final class SseStreamParser
     public const int DEFAULT_MAX_LINE_BYTES = 1_048_576;
 
     private string $lineBuffer = '';
+    private bool $sawDone = false;
+    private bool $endedCleanly = false;
+    private ?string $heldChunk = null;
+    private int $heldOffset = 0;
 
     /** Lines parseLines() scans between two looks at the clock. */
     private const int LINES_PER_TICK_CHECK = 256;
@@ -67,7 +77,7 @@ final class SseStreamParser
      * Handles:
      * - Line buffering across HTTP chunk boundaries
      * - Skipping non-data lines (event:, id:, retry:, comments)
-     * - Skipping the `[DONE]` sentinel
+     * - Ending iteration at the `[DONE]` sentinel
      * - JSON decode errors (silently skipped)
      *
      * Checks the status on the first chunk that is not a timeout, whether or not
@@ -112,24 +122,81 @@ final class SseStreamParser
                     $this->assertSuccessfulStatus();
                 }
 
-                // parseLines() yields its own Ticks while it scans lines that yield nothing.
-                foreach ($this->parseLines($chunk->getContent()) as $json) {
-                    if (!$json instanceof Tick && $this->tickDue()) {
-                        yield new Tick();
-                    }
-                    yield $json;
+                foreach ($this->parseLines($chunk->getContent()) as $event) {
+                    yield $event;
                 }
+                $this->heldChunk = null;
+
+                if ($this->sawDone) {
+                    break 2;
+                }
+
                 if ($this->tickDue()) {
                     yield new Tick();
                 }
 
                 if ($chunk->isLast()) {
-                    return;
+                    break 2;
                 }
             }
 
-            return;
+            break;
         }
+
+        $this->endedCleanly = $this->lineBuffer === '';
+    }
+
+    public function sawDone(): bool
+    {
+        return $this->sawDone;
+    }
+
+    public function endedCleanly(): bool
+    {
+        return $this->endedCleanly;
+    }
+
+    /**
+     * Clear the held chunk and decode its unread complete lines in order.
+     * Return the payloads decoded before the first oversized line or [DONE].
+     *
+     * @return list<array<array-key, mixed>>
+     */
+    public function heldPayloads(): array
+    {
+        $content = $this->heldChunk;
+        $this->heldChunk = null;
+        if ($content === null) {
+            return [];
+        }
+
+        $offset = $this->heldOffset;
+        $prefix = $this->lineBuffer;
+        $payloads = [];
+
+        while (($newline = strpos($content, "\n", $offset)) !== false) {
+            $bytes = self::completeLineBytes($prefix, $content, $offset, $newline);
+            if ($bytes > $this->maxLineBytes) {
+                break;
+            }
+
+            $line = substr($prefix . substr($content, $offset, $newline - $offset), 0, $bytes);
+            $prefix = '';
+            $offset = $newline + 1;
+
+            $payload = self::dataField($line);
+            if ($payload !== null) {
+                if (self::isDone($payload)) {
+                    break;
+                }
+                $json = json_decode($payload, true);
+                if (is_array($json)) {
+                    $payloads[] = $json;
+                }
+            }
+        }
+
+        return $payloads;
     }
 
     /**
@@ -142,12 +209,14 @@ final class SseStreamParser
      */
     private function parseLines(string $content): \Generator
     {
+        $this->heldChunk = $content;
+        $this->heldOffset = 0;
         $offset = 0;
         $length = strlen($content);
         $scanned = 0;
 
         while ($offset < $length) {
-            // Skipped lines (comments, blanks, [DONE], malformed JSON) yield nothing, so a large
+            // Skipped lines (comments, blanks, malformed JSON) yield nothing, so a large
             // chunk of them gets a Tick every so often too.
             if (++$scanned % self::LINES_PER_TICK_CHECK === 0 && $this->tickDue()) {
                 yield new Tick();
@@ -163,33 +232,62 @@ final class SseStreamParser
                 return;
             }
 
-            // CRLF: the CR is part of the newline, so it is neither measured nor kept.
-            $crlf = ($newline > $offset ? $content[$newline - 1] : substr($this->lineBuffer, -1)) === "\r";
-            $this->assertLineFits(strlen($this->lineBuffer) + $newline - $offset - ($crlf ? 1 : 0));
-            $line = $this->lineBuffer . substr($content, $offset, $newline - $offset - ($newline > $offset && $crlf ? 1 : 0));
-            if ($crlf && $newline === $offset) {
-                $line = substr($line, 0, -1);
+            $bytes = self::completeLineBytes($this->lineBuffer, $content, $offset, $newline);
+            $this->assertLineFits($bytes);
+            $line = substr($this->lineBuffer . substr($content, $offset, $newline - $offset), 0, $bytes);
+            $json = null;
+
+            $payload = self::dataField($line);
+            if ($payload !== null) {
+                if (self::isDone($payload)) {
+                    $this->sawDone = true;
+                    $this->lineBuffer = '';
+
+                    return;
+                }
+                $json = json_decode($payload, true);
             }
+
+            // A consumer stopping on this Tick can still recover the payload about to be yielded.
+            if ($json !== null && $this->tickDue()) {
+                yield new Tick();
+            }
+
             $this->lineBuffer = '';
             $offset = $newline + 1;
-
-            if (!str_starts_with($line, 'data: ')) {
-                continue;
+            $this->heldOffset = $offset;
+            if ($json !== null) {
+                yield $json;
             }
-
-            $payload = substr($line, 6);
-
-            if ($payload === '[DONE]') {
-                continue;
-            }
-
-            $json = json_decode($payload, true);
-            if ($json === null) {
-                continue;
-            }
-
-            yield $json;
         }
+    }
+
+    /** Measure a complete line without its LF or CRLF. */
+    private static function completeLineBytes(string $prefix, string $content, int $offset, int $newline): int
+    {
+        $crlf = ($newline > $offset ? $content[$newline - 1] : substr($prefix, -1)) === "\r";
+
+        return strlen($prefix) + $newline - $offset - ($crlf ? 1 : 0);
+    }
+
+    /**
+     * The value of a `data:` line with its one optional leading space removed, as SSE parsing
+     * does, or null for any other line.
+     */
+    private static function dataField(string $line): ?string
+    {
+        if (!str_starts_with($line, 'data:')) {
+            return null;
+        }
+
+        $value = substr($line, 5);
+
+        return str_starts_with($value, ' ') ? substr($value, 1) : $value;
+    }
+
+    private static function isDone(string $payload): bool
+    {
+        return trim($payload, " \t") === '[DONE]';
     }
 
     /**

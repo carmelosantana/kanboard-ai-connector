@@ -1,5 +1,81 @@
 # Upgrading
 
+## Upgrading to 0.24.2
+
+0.24.2 improves OpenAI-compatible stream usage reporting and SSE end-marker handling.
+
+### Behaviour changes
+
+| Change | Who is affected | What to do |
+|--------|-----------------|------------|
+| OpenAI-compatible usage is merged field by field across normal, in-band error and held frames. A present field wins, including `0`. An omitted or invalid field keeps its earlier value. If the derived total overflows, the frame's usage is ignored. | Consumers and subclasses of OpenAI-compatible providers | Overrides of `parseUsage()` or `streamChunkUsage()` that reinterpret the `usage` object apply only to the first usage frame and to snapshots reported outside the `usage` object. Later `usage` frames merge the standard fields. |
+| A `[DONE]` padded with spaces or tabs ends the stream. A payload with any other padding byte is treated as data. | SSE stream consumers | Nothing |
+| The abandon scan keeps usage held before a line over the cap and stops at `[DONE]`. | Usage listeners metering abandoned SSE streams | Use the reported usage from before the oversized line or end marker. |
+
+## Upgrading to 0.24.1
+
+0.24.1 changes when an OpenAI-compatible stream ends, reads `data:` lines without the space, and keeps usage on in-band error frames.
+
+### Behaviour changes
+
+| Change | Who is affected | What to do |
+|--------|-----------------|------------|
+| OpenAI-compatible streams yield `Finish` with `complete: true` at the usage chunk after the finish reason, as before 0.23.0 rather than waiting for `[DONE]`. A stream that stalls or closes after that chunk no longer waits for the idle timeout or ends `complete: false`. A frame after the usage chunk, including an `error` frame, is not read. Without a usage chunk, `[DONE]` still marks the end. | Consumers of OpenAI-compatible streams | Nothing, unless you relied on an error frame after the usage chunk |
+| `SseStreamParser` reads `data:` lines with or without the space after the colon, `data:[DONE]` included, as SSE allows. | Servers that send `data:` without the space | Nothing |
+| The usage carried on an in-band error frame (OpenAI-compatible) or `error` event (Anthropic) reaches the `UsageReport` before the stream throws. | Usage listeners metering failed streams | Use the reported usage; the report says `failed` and `complete: false` |
+
+## Upgrading to 0.24.0
+
+0.24.0 drives `claude` and `codex` on a user's subscription login. See
+[CLI subscription providers](PROVIDERS.md#cli-subscription-providers).
+
+### Added
+
+| Addition | What it does |
+|----------|--------------|
+| `codex-cli` provider (alias `codexcli`) and `CodexCliVendorAdapter` | Runs `codex exec --json --ephemeral --skip-git-repo-check -s read-only --ignore-user-config` through the host's `CliRuntimeInterface`. Streaming is per completed item. |
+| `subscription` option for `claude-cli` | A boolean `true` in the provider config (or `new ClaudeCliVendorAdapter(subscription: true)`) swaps `--bare` for `--setting-sources ""`, so the CLI uses its own login in its config directory. Any other value keeps `--bare`. |
+| `CliProcessRequest::$files` and `resolvedArguments()` | A trailing optional `array<string,string>` of file name to contents. Runtimes write the files into a fresh private directory and pass `resolvedArguments($dir)`, which replaces each `{{file:NAME}}` token with the file's path. |
+| `CliAuthException` | Thrown in subscription mode when the CLI is not signed in. Message: `<vendor> CLI is not signed in`. |
+| `PlanLimitException` | Thrown in subscription mode when the plan limit is reached. Message: `<vendor> plan limit reached`; `resetsAt()` gives a Unix timestamp when the CLI reports one. |
+
+### Behaviour changes
+
+| Change | Who is affected | What to do |
+|--------|-----------------|------------|
+| `CliProvider::structured()` passes the schema natively: `--json-schema` for Claude (read back from `structured_output`) and `--output-schema {{file:schema.json}}` for Codex. The best-effort decode stays as the fallback. | Custom `CliRuntimeInterface` implementations | Write `CliProcessRequest::$files` and run `resolvedArguments()` before spawning. Give Codex strict schemas (`"additionalProperties": false`). |
+| `CliProvider` streams through the Codex adapter report `Finish::$complete` from the `turn.completed` event, as Claude streams do from `result`. | Usage listeners and `Finish` consumers on `codex-cli` | None. |
+
+The default `claude-cli` argv (`--bare`, API key only) is unchanged.
+
+## Upgrading to 0.23.0
+
+See [Stream completion](PROVIDERS.md#stream-completion) for each provider's end marker.
+
+### Added
+
+| Addition | What it does |
+|----------|--------------|
+| `Finish::$complete` and `UsageReport::$complete` | Record whether the provider's end marker was read. Both are trailing optional `?bool` constructor parameters that default to `null`. |
+
+### Behaviour changes
+
+| Change | Who is affected | What to do |
+|--------|-----------------|------------|
+| When a consumer abandons an SSE stream, the usage listener can report exact usage from bytes already held by the parser. The same recovery runs when a stream throws before `Finish`. | Usage listeners tracking interrupted requests | Use the reported token counts when available. `complete` is `false` when the stream ends without a `Finish`. |
+| `SseStreamParser::events()` now ends at `data: [DONE]`. Previously it skipped the sentinel and kept reading. | Direct callers of `SseStreamParser` that rely on payloads after `[DONE]` | Arrange for those payloads to arrive before `[DONE]`. |
+| OpenAI-compatible streams now yield `Finish` on `[DONE]`. The last usage frame before `[DONE]` takes precedence. If a server sends usage, omits `[DONE]`, and keeps the connection open, the stream waits for EOF or the idle timeout. EOF yields `Finish` with `complete: false`. The idle timeout throws `TimeoutException`. Previously `Finish` arrived at the first usage chunk after the finish reason. | Consumers of OpenAI-compatible streams | Read the final usage from `Finish`. Check `complete` to see whether `[DONE]` arrived. |
+
+## Upgrading to 0.22.1
+
+0.22.1 makes OpenAI-compatible streams fail on an in-band error frame.
+
+### Behaviour changes
+
+| Change | Who is affected | What to do |
+|--------|-----------------|------------|
+| `OpenAICompatibleProvider::streamEvents()` (and `OllamaProvider`, `XAIProvider`, `MistralProvider`, `LlamaServerProvider`, and `structuredEvents()` on each) throws `ProviderException` when the stream carries an `{"error": {...}}` frame before its `Finish`, as `AnthropicProvider` does for its `error` event. The message is `<type or code>: <message>`. 0.22.0 skipped the frame and ended `Finish(Stop)` after a finish chunk, or `Finish(Error)` without one. The `UsageReport` says `failed` with `finishReason` Error. | Callers that treat a `Finish(Stop)` from these streams as complete | Catch `ProviderException` around the stream, as for Anthropic |
+
 ## Upgrading to 0.22.0
 
 0.22 aligns Responses structured streaming with the other providers, hardens agent and MCP handling, and normalizes Gemini enums.
