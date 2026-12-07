@@ -24,8 +24,8 @@ Providers abstract the differences between LLM APIs. php-agents ships with provi
 `LlamaServerProvider` has the OpenAI Compatible column's features; image input needs a server
 started with a multimodal projector (`--mmproj`).
 
-**CliProvider** (the `claude` CLI vendor) runs as a raw chat completion and has a narrower profile:
-`chat()`, `stream()`, `streamEvents()`, `structured()` (best-effort JSON), `models()`, `isAvailable()`, and
+**CliProvider** (Claude Code and Codex CLIs) runs as a raw chat completion and has a narrower profile:
+`chat()`, `stream()`, `streamEvents()`, `structured()`, `models()`, `isAvailable()`, and
 `withModel()` are supported. Native tool calling and image input are **not** in v1 — the host app's
 own toolkits run the tools and prior tool history is folded into the prompt. It does not implement
 `StructuredStreaming`. See
@@ -121,7 +121,7 @@ use CarmeloSantana\PHPAgents\Provider\OpenAICompatibleProvider;
 $provider = new OpenAICompatibleProvider(
     model: 'gpt-4o',
     apiKey: getenv('OPENAI_API_KEY'),
-    baseUrl: 'https://api.openai.com/v1',  // default
+    baseUrl: 'https://api.openai.com/v1',
 );
 ```
 
@@ -130,17 +130,13 @@ $provider = new OpenAICompatibleProvider(
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `model` | `string` | — | Model identifier (required) |
+| `baseUrl` | `string` | `'http://localhost:11434/v1'` | API base URL; the default is a local Ollama, so pass the service's URL (`https://api.openai.com/v1` for OpenAI) |
 | `apiKey` | `string` | `''` | API key for authentication |
-| `baseUrl` | `string` | `'https://api.openai.com/v1'` | API base URL |
 | `httpClient` | `?HttpClientInterface` | `null` | Custom Symfony HTTP client |
+| `logger` | `?LoggerInterface` | `null` | PSR-3 logger |
+| `discoveredProviderName` | `string` | `'openai'` | The `provider` of the models `models()` returns |
 
-### Environment Variables
-
-The provider reads these if not passed directly:
-
-| Variable | Used By |
-|----------|---------|
-| `OPENAI_API_KEY` | `OpenAICompatibleProvider` |
+The constructor reads no environment variable; pass `apiKey`. See [ProviderFactory Environment Variables](#providerfactory-environment-variables) for the variables the factory reads.
 
 ### Streaming with Tool Calls
 
@@ -244,7 +240,7 @@ use CarmeloSantana\PHPAgents\Provider\OllamaProvider;
 
 $provider = new OllamaProvider(
     model: 'llama3.2',
-    baseUrl: 'http://localhost:11434',  // default
+    baseUrl: 'http://localhost:11434/v1',  // default
 );
 ```
 
@@ -252,9 +248,12 @@ $provider = new OllamaProvider(
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `model` | `string` | — | Model name (as pulled with `ollama pull`) |
-| `baseUrl` | `string` | `'http://localhost:11434'` | Ollama server URL |
+| `model` | `string` | `'llama3.2'` | Model name (as pulled with `ollama pull`) |
+| `baseUrl` | `string` | `'http://localhost:11434/v1'` | Ollama's OpenAI-compatible URL, including `/v1`; model listing and health checks strip the `/v1` |
 | `httpClient` | `?HttpClientInterface` | `null` | Custom HTTP client |
+| `numCtx` | `int` | `65536` | Context size sent as `options.num_ctx` |
+| `logger` | `?LoggerInterface` | `null` | PSR-3 logger |
+| `reasoningEffort` | `?ReasoningEffort` | `null` | Sent as `reasoning_effort` unless the caller options set it |
 
 ### Model Discovery
 
@@ -273,11 +272,7 @@ if ($provider->isAvailable()) {
 // Hits GET /api/tags — returns true if 2xx
 ```
 
-### Environment Variables
-
-| Variable | Used By |
-|----------|---------|
-| `OLLAMA_HOST` | `OllamaProvider` (falls back to `http://localhost:11434`) |
+`ProviderFactory` reads `OLLAMA_HOST`; see [ProviderFactory Environment Variables](#providerfactory-environment-variables).
 
 ## AnthropicProvider
 
@@ -297,9 +292,10 @@ $provider = new AnthropicProvider(
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `model` | `string` | `'claude-sonnet-5-5'` | Model identifier |
-| `apiKey` | `string` | `''` | Anthropic API key |
 | `baseUrl` | `string` | `'https://api.anthropic.com/v1'` | API base URL |
+| `apiKey` | `string` | `''` | Anthropic API key |
 | `httpClient` | `?HttpClientInterface` | `null` | Custom HTTP client |
+| `logger` | `?LoggerInterface` | `null` | PSR-3 logger |
 
 ### Image Support
 
@@ -407,6 +403,8 @@ $models = $provider->models();
 // read from max_input_tokens, max_tokens and capabilities, following has_more for up to 10 pages
 ```
 
+A page over 2 MiB, or a listing past 5,000 models, falls back to the static list.
+
 Static fallback models:
 
 | Model | Context Window | Max Output |
@@ -426,11 +424,7 @@ if ($provider->isAvailable()) {
 // Makes actual HTTP request to /models endpoint
 ```
 
-### Environment Variables
-
-| Variable | Used By |
-|----------|---------|
-| `ANTHROPIC_API_KEY` | `AnthropicProvider` |
+`ProviderFactory` reads `ANTHROPIC_API_KEY`; see [ProviderFactory Environment Variables](#providerfactory-environment-variables).
 
 ## GeminiProvider
 
@@ -478,11 +472,7 @@ $message = new UserMessage([
 ]);
 ```
 
-### Environment Variables
-
-| Variable | Used By |
-|----------|---------|
-| `GEMINI_API_KEY` | `GeminiProvider` |
+`ProviderFactory` reads `GEMINI_API_KEY`; see [ProviderFactory Environment Variables](#providerfactory-environment-variables).
 
 ## OpenAIResponsesProvider
 
@@ -511,9 +501,11 @@ $provider = new OpenAIResponsesProvider(
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `model` | `string` | — | Model identifier (required) |
-| `apiKey` | `string` | `''` | OpenAI API key |
 | `baseUrl` | `string` | `'https://api.openai.com/v1'` | API base URL |
+| `apiKey` | `string` | `''` | OpenAI API key |
 | `httpClient` | `?HttpClientInterface` | `null` | Custom HTTP client |
+| `logger` | `?LoggerInterface` | `null` | PSR-3 logger |
+| `discoveredProviderName` | `string` | `'openai'` | The `provider` of the models `models()` returns |
 
 ### Auto-Routing
 
@@ -521,21 +513,13 @@ $provider = new OpenAIResponsesProvider(
 
 ```json
 {
-    "models": {
-        "providers": {
-            "openai": {
-                "api": "openai-responses"
-            }
-        }
+    "providers": {
+        "openai": { "api": "openai-responses" }
     }
 }
 ```
 
-### Environment Variables
-
-| Variable | Used By |
-|----------|---------|
-| `OPENAI_API_KEY` | `OpenAIResponsesProvider` |
+`ProviderFactory` reads `OPENAI_API_KEY`; see [ProviderFactory Environment Variables](#providerfactory-environment-variables).
 
 ## XAIProvider
 
@@ -561,11 +545,7 @@ xAI uses different content type names than OpenAI for vision messages. The provi
 
 Both URL and base64 data URI images are supported.
 
-### Environment Variables
-
-| Variable | Used By |
-|----------|---------|
-| `XAI_API_KEY` | `XAIProvider` |
+`ProviderFactory` reads `XAI_API_KEY`; see [ProviderFactory Environment Variables](#providerfactory-environment-variables).
 
 ## MistralProvider
 
@@ -597,23 +577,18 @@ Mistral requires `tool_call_id` to be exactly 9 alphanumeric characters (`[a-zA-
 
 The normalization is deterministic (SHA-256 hash-based), so the same conversation replayed produces identical IDs. IDs already in Mistral's format pass through unchanged. The mapping is applied consistently to both assistant message `tool_calls[].id` and tool result `tool_call_id` fields to maintain correct pairing.
 
-### Environment Variables
-
-| Variable | Used By |
-|----------|---------|
-| `MISTRAL_API_KEY` | `MistralProvider` |
+`ProviderFactory` reads `MISTRAL_API_KEY`; see [ProviderFactory Environment Variables](#providerfactory-environment-variables).
 
 ## CliProvider (CLI Vendors)
 
-`CliProvider` drives a local command-line binary as an LLM backend instead of an HTTP API. The first
-supported vendor is the **Claude Code CLI** (`claude`), run headless as a raw chat completion. It is
-the expandable path for adding other CLIs (codex, grok, deepseek, ...) later.
+`CliProvider` runs the **Claude Code CLI** (`claude`) or **Codex CLI** (`codex`) as a headless chat
+backend through a host-supplied runtime.
 
 Two seams keep the design open and the library dependency-free:
 
 - **`CliVendorAdapterInterface`** — vendor-specific knowledge: how to turn messages/tools/model into
   argv + stdin for a given binary, how to parse its stdout into a `Response`/`Usage`, and the model
-  catalog. One adapter per binary; `ClaudeCliVendorAdapter` is the first.
+  catalog. Each binary has its own adapter.
 - **`CliRuntimeInterface`** — host-supplied process executor. php-agents never calls `proc_open` (it
   depends only on `symfony/http-client` + `psr/log`); the host injects a runtime that spawns the
   binary, and lets
@@ -654,20 +629,70 @@ raised as an exception.
 — it only accepts `--model <alias|id>`. `models()` therefore returns a fixed list of the stable
 aliases (`fable`, `opus`, `sonnet`, `haiku`); any full id works via the model string.
 
-### Authentication & terms
+### CLI subscription providers
 
-The provider delegates authentication entirely to the user's existing `claude` install (its API key
-or a token from `claude setup-token` / `CLAUDE_CODE_OAUTH_TOKEN`). It does **not** drive a claude.ai
-Pro/Max subscription login — Anthropic's terms reserve subscription auth for approved integrations and
-direct third-party products to API-key auth. Use this provider only to invoke a CLI you have already
-authenticated yourself.
+Inject a `CliRuntimeInterface` into `ProviderFactory` and use a model string such as
+`claude-cli/sonnet` or `codex-cli/gpt-5.5`. The aliases are `claudecli` and `codexcli`.
+Set the boolean `subscription` to `true` in the Claude provider config to enable its subscription
+login. Claude defaults to API-key mode with `--bare`. Codex uses its CLI login for subscription runs.
+The provider config's `binary` applies to `claude-cli` only; `codex-cli` always runs `codex`.
+
+| Vendor | Subscription argv | Prompt |
+|---|---|---|
+| Claude | `claude -p --tools "" --strict-mcp-config --setting-sources "" --no-session-persistence` with optional `--model <id>` and `--system-prompt <system>`. Chat uses `--output-format json`. Streaming uses `--output-format stream-json --verbose --include-partial-messages`. | The flattened transcript on stdin |
+| Codex | `codex exec --json --ephemeral --skip-git-repo-check -s read-only --ignore-user-config` with optional `-m <model>` and a final `-` argument. | The flattened transcript on stdin. Close stdin after writing the prompt. |
+
+For each subscription run, the runtime sets `CLAUDE_CONFIG_DIR` or `CODEX_HOME` to the acting
+user's private directory and runs with an environment free of API keys. Each user signs in to the
+unmodified CLI through its own flow, using `claude auth login --claudeai` or
+`codex login --device-auth` in that same directory. The vendor's plan terms apply. The CLI
+manages its own credentials, and the host scopes each login to its owner's requests without
+collecting or intermediating credentials.
+
+`structured()` sends the JSON schema as `--json-schema <schema>` for Claude, which returns
+`structured_output`. For Codex it sends `--output-schema {{file:schema.json}}`. The request's
+`files` map holds the contents under `schema.json`. The runtime writes the files into a fresh
+private directory, calls `resolvedArguments()` with that directory to replace each
+`{{file:<name>}}` token with its file path, and removes the files after the run.
+
+Codex accepts only strict schemas: every object needs `"additionalProperties": false`,
+or the turn fails with a 400 `invalid_json_schema`. Claude accepts either.
+
+Codex streams completed `agent_message` items from JSONL events. Each item carries whole text,
+and a runtime chunk can contain multiple items. The `turn.completed` event carries usage.
+
+- `CliAuthException` reports a missing login with the message `<vendor> CLI is not signed in`.
+- `PlanLimitException` reports an exhausted plan with the message `<vendor> plan limit reached`.
+  Its `resetsAt()` returns a Unix timestamp when a reset time is available. The host can use this
+  exception to try the user's next provider profile.
 
 ### Token budgeting
 
 The Claude SDK JSON output reports `usage.input_tokens`, `output_tokens`,
 `cache_read_input_tokens`, `cache_creation_input_tokens`, and `total_cost_usd`. The adapter folds the
 input + cache tokens into `Usage.promptTokens` so host-side budget tracking works the same as for
-HTTP providers. It does not report the cache figures separately.
+HTTP providers. It does not report the cache figures separately. `CliProvider` implements
+`UsageReporting`, so a [usage listener](#usage-listener) receives one report per CLI run.
+
+## ProviderFactory Environment Variables
+
+Providers read no environment variable: a directly constructed provider uses the `apiKey` and
+`baseUrl` you pass. `ProviderFactory` reads these when it builds a provider from a model string;
+a set, non-empty variable wins over the config's `apiKey`:
+
+| Variable | Provider name | Builds |
+|----------|---------------|--------|
+| `OPENAI_API_KEY` | `openai` | `OpenAICompatibleProvider`, or `OpenAIResponsesProvider` for Codex models or `api: openai-responses` |
+| `ANTHROPIC_API_KEY` | `anthropic` | `AnthropicProvider` |
+| `OPENROUTER_API_KEY` | `openrouter` | `OpenAICompatibleProvider` |
+| `XAI_API_KEY` | `xai` | `XAIProvider` |
+| `GEMINI_API_KEY` | `gemini` (`google`) | `GeminiProvider` |
+| `MISTRAL_API_KEY` | `mistral` | `MistralProvider` |
+| `MINIMAX_API_KEY` | `minimax` | `OpenAICompatibleProvider` |
+| `OLLAMA_HOST` | `ollama` | `OllamaProvider`, with the base URL `$OLLAMA_HOST/v1` in place of the config's `baseUrl` |
+
+Any other provider name builds an `OpenAICompatibleProvider` that reads `<NAME>_API_KEY` (the name
+upper-cased). `llama-cpp`, `claude-cli` and `codex-cli` read no variable.
 
 ## Streaming Events
 
@@ -682,7 +707,7 @@ events from `CarmeloSantana\PHPAgents\Provider\Stream`:
 | `ToolInputDelta` | `index`, `id`, `delta` | A raw fragment of the call's argument JSON |
 | `ToolInputEnd` | `index`, `id`, `name`, `arguments`, `metadata` | The call's arguments are complete and decoded to a JSON object |
 | `Tick` | none | The stream has been silent for `RequestLimits::$tickInterval`, or (SSE providers) that long has passed since the last tick while data keeps arriving |
-| `Finish` | `reason`, `rawReason`, `usage`, `model`, `contentBlocks` | Exactly once, last, on every stream that does not throw |
+| `Finish` | `reason`, `rawReason`, `usage`, `model`, `contentBlocks`, `complete` | Exactly once, last, when the stream is consumed to its end without throwing |
 
 ```php
 use CarmeloSantana\PHPAgents\Provider\Stream\Finish;
@@ -712,7 +737,11 @@ foreach ($provider->streamEvents($messages, $tools) as $event) {
   that do not decode to a JSON object get no `ToolInputEnd`; the call is dropped, and when the response
   would otherwise have finished with `ToolUse` the `Finish` reason is `Error`. Another reason, such
   as `MaxTokens`, is kept. `chat()` applies the same rule to its `toolCalls` and finish reason.
-- A stream that throws (`ProviderException`, symfony HTTP exceptions) has no `Finish`.
+- A stream that throws has no `Finish`. A 4xx or 5xx throws `HttpStatusException`, a
+  `ProviderException`; a transport failure throws symfony's `TransportExceptionInterface`. An
+  `{"error": {...}}` frame in an OpenAI-compatible stream (`OpenAICompatibleProvider`, its
+  subclasses, and `structuredEvents()` on each) throws `ProviderException` with the message
+  `<type or code>: <message>`, as an Anthropic `error` event does, even after a finish chunk.
 - Per-call metadata, such as Gemini's `thoughtSignature`, is on `ToolInputEnd->metadata`.
 
 ### The `stream()` shape
@@ -741,13 +770,13 @@ when the next chunk arrives:
 | Any provider on an injected HTTP client that ignores the timeout argument of symfony's `stream()` | — | Per chunk only |
 
 When a consumer stops iterating (a cancel or a run limit), the provider cancels the HTTP response.
-So does a stream that fails after a successful status (an SSE line over the cap, a provider error
-event, a timeout). A 4xx or 5xx throws `Exception\HttpStatusException` before any of the body is
+So does a stream that fails after a successful status (an SSE line over the cap, an Anthropic
+`error` event or an OpenAI-compatible `{"error": {...}}` frame, a timeout). A 4xx or 5xx throws `Exception\HttpStatusException` before any of the body is
 read: its message names the status only (`Provider returned HTTP 429`), it implements symfony's
 `ClientExceptionInterface` (4xx) or `ServerExceptionInterface` (5xx), and its response stays open so
 the caller can read a bounded part of the error body. A caller that does not want the body calls
-`$e->getResponse()->cancel()`; the agent reads at most 64 KiB for its `API response:` line, then
-cancels.
+`$e->getResponse()->cancel()`. For a 4xx the agent reads at most 64 KiB for its `API response:`
+line, then cancels. A 5xx response is cancelled without reading its body.
 With ticks on, the parser keeps the idle deadline itself: once `idleTimeout` seconds pass with no
 data it throws symfony's idle-timeout `TimeoutException`, up to one `tickInterval` late, and an
 `idleTimeout` of `0.0` sets no idle deadline. A tick never extends `idleTimeout` or `maxDuration`.
@@ -789,9 +818,66 @@ and bidi characters into spaces and cuts them to 128 characters plus `…` (see 
 | `GeminiProvider` | The candidate's `finishReason`, or `promptFeedback.blockReason` for a blocked prompt |
 | `CliProvider` | `''` |
 
+### Stream completion
+
+`Finish::$complete` is a trailing optional `?bool` that defaults to `null`.
+
+- `true`: the provider's end marker was read.
+- `false`: the stream ended before it, through EOF, a throw, or the consumer abandoning the generator.
+- `null`: the source can't tell.
+
+| Provider or adapter | End marker |
+| --- | --- |
+| OpenAI-compatible and its subclasses | `data: [DONE]`, or a usage chunk at or after the `finish_reason` chunk |
+| Anthropic | `message_stop` |
+| OpenAI Responses | `response.completed`, `response.incomplete` or `response.failed` |
+| Gemini | A chunk carrying `finishReason` or `promptFeedback.blockReason`, followed by the end of the stream with no partial line held |
+| `CliProvider` | The adapter's end event (Claude `result` or Codex `turn.completed`) and a clean exit |
+| `StreamsEventsFromResponses` | A `chat()` response it received whole |
+
+OpenAI-compatible streams yield a completed `Finish` at the first chunk from the
+`finish_reason` chunk onward that carries `usage`. OpenAI sends that usage chunk last, right
+before `[DONE]`, so the stream doesn't wait for `[DONE]` or for the connection to close. A frame
+after that chunk, an `error` frame included, isn't read. Without a usage chunk, `[DONE]` is the
+end marker. A `[DONE]` without a `finish_reason` still yields `Finish(Error)` with
+`complete: true`.
+
+An in-band `error` frame throws `ProviderException`. Usage carried on that frame, or on
+Anthropic's `error` event, still reaches the usage report, which says `failed` with
+`complete: false`.
+
+`CliProvider` recognises `result` as the end marker for `ClaudeCliVendorAdapter` and
+`turn.completed` for `CodexCliVendorAdapter`.
+A clean stream through a custom streaming `CliVendorAdapterInterface` reports `complete: null`.
+When an adapter uses the blocking fallback for `streamEvents()`, the parsed result and a clean
+exit together give `complete: true`.
+
 ## Usage listener
 
 Usage listeners are available starting in 0.19.
+
+```php
+use CarmeloSantana\PHPAgents\Contract\UsageListener;
+use CarmeloSantana\PHPAgents\Contract\UsageReporting;
+use CarmeloSantana\PHPAgents\Message\UserMessage;
+use CarmeloSantana\PHPAgents\Provider\UsageReport;
+
+if ($provider instanceof UsageReporting) {
+    $provider = $provider->withUsageListener(new class implements UsageListener {
+        public function onUsage(UsageReport $report): void
+        {
+            printf(
+                "%s %s: %s tokens\n",
+                $report->operation,
+                $report->model,
+                $report->usage?->totalTokens ?? 'unknown',
+            );
+        }
+    });
+    $provider->chat([new UserMessage('Hello!')]);
+}
+```
+
 Implement `CarmeloSantana\PHPAgents\Contract\UsageListener::onUsage(UsageReport $report)` and pass
 the listener to `withUsageListener()` on a provider that implements `UsageReporting`. The method
 returns a provider copy with the supplied listener. Copies made with `withModel()` or
@@ -799,7 +885,7 @@ returns a provider copy with the supplied listener. Copies made with `withModel(
 `CarmeloSantana\PHPAgents\Provider\CompositeUsageListener` to `withUsageListener()`. The composite
 isolates failures in each listener. If a listener throws out of `onUsage()`, the provider catches
 it and warns through its logger with only the exception class. The call's result or exception is
-preserved. See the [README example](../README.md#usage-listener).
+preserved.
 
 The listener receives one `CarmeloSantana\PHPAgents\Provider\UsageReport` per inference HTTP
 request or CLI run. `operation` is `chat`, `stream` (for `stream()` and `streamEvents()`) or
@@ -813,13 +899,21 @@ request or CLI run. `operation` is `chat`, `stream` (for `stream()` and `streamE
 | `usage` | Normalised token counts, or `null` when unavailable |
 | `requestId`, `responseId` | Vendor request header ID and response body ID, each `null` when unavailable. Both are `null` for CLI runs. |
 | `finishReason`, `failed` | Normalised finish reason and whether the request failed |
+| `complete` | Matches `Finish::$complete` for a stream, or `false` if the stream ends without a `Finish`. For blocking `chat()` and `structured()`, `true` on success and `null` if they throw. |
 | `durationMs` | Elapsed milliseconds from the start of the request through parsing, failure or stream termination |
+
+Blocking `CliProvider::chat()` reports `complete: true` whenever it parses a result, even on
+a nonzero exit. A CLI stream requires a clean exit as well as the result to report `true`.
 
 Reports contain request metadata and token counts only. A report has `failed = true` when the
 request throws, ends with `ProviderFinishReason::Error`, or the stream is destroyed before
-`Finish`. A failed report includes any usage parsed before termination. Streaming `durationMs`
-includes the consumer's own pace between chunks and ends at `Finish`, an exception or generator
-destruction.
+`Finish`. A failed report includes any usage parsed before termination. When an SSE stream
+fails or is abandoned before `Finish`, the provider also scans the rest of the current chunk
+already in memory for exact usage. It skips malformed lines and the partial last line, and
+stops at the first oversized line or `[DONE]`. OpenAI-compatible providers merge held usage frames field by field.
+Other providers take the last held usage frame. The scan never reads the network, yields events, or throws.
+Streaming `durationMs` includes the consumer's own pace between chunks and ends at `Finish`,
+an exception or generator destruction.
 
 Reporting covers model generation. Embeddings, model
 discovery, availability checks, Ollama model management, Gemini image downloads and MCP
@@ -837,7 +931,7 @@ arguments as `structured()`, a bare schema or a `{name, schema}` envelope, and y
 | `StructuredDelta` | `delta` | Each fragment of the JSON document; concatenated, they are the document |
 | `ReasoningDelta` | `delta` | Each reasoning fragment, where the provider sends reasoning |
 | `Tick` | none | As in `streamEvents()` |
-| `Finish` | `reason`, `rawReason`, `usage`, `model`, `contentBlocks` | Exactly once, last. `Stop` means the document is complete |
+| `Finish` | `reason`, `rawReason`, `usage`, `model`, `contentBlocks`, `complete` | Exactly once, last, when consumed to the end without throwing. `Stop` means the document is complete |
 
 Nothing validates the document against the schema: decode it and validate it before you use it.
 The OpenAI-compatible providers, `OpenAIResponsesProvider`, `AnthropicProvider` and
@@ -941,7 +1035,7 @@ A response over the byte cap is aborted with a `ProviderException` whose message
 
 ### No Redirects
 
-Providers follow no redirect. A base URL that answers 3xx to `chat()`, `stream()` or `structured()`, including a same-host `http://` to `https://` redirect, fails with `ProviderException` and the message `Provider request refused: redirect not followed (...)`, instead of re-sending the API key header and the conversation to the host the `Location` names. A streamed request refuses a 3xx before reading any data, and turns a 4xx or 5xx into a status-only `HttpStatusException` whose open response still lets the agent read the API error message. Embedding providers do not follow a 3xx either: `embedText()` and `OllamaEmbeddingProvider::embedDocuments()` report it as `ProviderException::embeddingFailed()`, and `OpenAIEmbeddingProvider::embedDocuments()` lets symfony/http-client's `RedirectionExceptionInterface` through. `isAvailable()` and `models()` treat a 3xx like any failed request: `isAvailable()` returns `false`, and `models()` returns its fallback (an empty list, or Anthropic's built-in list). Point the base URL at the final address.
+Providers follow no redirect. A base URL that answers 3xx to `chat()`, `stream()` or `structured()`, including a same-host `http://` to `https://` redirect, fails with `ProviderException` and the message `Provider request refused: redirect not followed (...)`, instead of re-sending the API key header and the conversation to the host the `Location` names. A streamed request refuses a 3xx before reading any data, and turns a 4xx or 5xx into a status-only `HttpStatusException`. Its response stays open, so the agent can read a 4xx's API error message. A 5xx response is cancelled without reading its body. Embedding providers do not follow a 3xx either: `embedText()` and `OllamaEmbeddingProvider::embedDocuments()` report it as `ProviderException::embeddingFailed()`, and `OpenAIEmbeddingProvider::embedDocuments()` lets symfony/http-client's `RedirectionExceptionInterface` through. `isAvailable()` and `models()` treat a 3xx like any failed request: `isAvailable()` returns `false`, and `models()` returns its fallback (an empty list, or Anthropic's built-in list). Point the base URL at the final address.
 
 ### Gemini Image URLs
 
@@ -1011,6 +1105,7 @@ Static helpers for JSON Schema normalization. Each method operates on a single s
 | Method | Purpose |
 |--------|---------|
 | `stripKeywords(array $schema, array $keywords)` | Remove unsupported keywords from a schema node |
+| `stripKeywordsWithPrefix(array $schema, string $prefix)` | Remove every keyword that starts with a prefix, such as `x-` |
 | `flattenCombinator(array $schema, string $combinator)` | Replace `anyOf`/`oneOf`/`allOf` with the first non-null variant |
 | `demoteConstraints(array $schema, array $templates)` | Move constraint metadata (minLength, enum, etc.) into the description field |
 

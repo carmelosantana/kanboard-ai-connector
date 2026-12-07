@@ -11,6 +11,8 @@ use CarmeloSantana\PHPAgents\Contract\MessageInterface;
 use CarmeloSantana\PHPAgents\Enum\ModelCapability;
 use CarmeloSantana\PHPAgents\Enum\ProviderFinishReason;
 use CarmeloSantana\PHPAgents\Enum\Role;
+use CarmeloSantana\PHPAgents\Exception\CliAuthException;
+use CarmeloSantana\PHPAgents\Exception\PlanLimitException;
 use CarmeloSantana\PHPAgents\Provider\Response;
 use CarmeloSantana\PHPAgents\Provider\Usage;
 
@@ -23,9 +25,10 @@ use CarmeloSantana\PHPAgents\Provider\Usage;
  * is flattened into a single prompt on stdin; Coqui's own toolkits and safety
  * model stay in control of the turn.
  *
- * Auth is delegated entirely to the user's existing `claude` install (API key or
- * `claude setup-token`). We never drive a claude.ai subscription login, which
- * Anthropic's terms reserve for approved integrations.
+ * The default mode (`--bare`) authenticates only through `ANTHROPIC_API_KEY` or
+ * `apiKeyHelper`. Subscription mode uses the login the Claude binary manages in
+ * its config directory. The host must never collect or store those credentials.
+ * See https://code.claude.com/docs/en/legal-and-compliance (2026-12-01).
  */
 final class ClaudeCliVendorAdapter implements CliVendorAdapterInterface
 {
@@ -33,6 +36,7 @@ final class ClaudeCliVendorAdapter implements CliVendorAdapterInterface
 
     public function __construct(
         private readonly string $binary = 'claude',
+        private readonly bool $subscription = false,
     ) {}
 
     public function binaryName(): string
@@ -53,7 +57,7 @@ final class ClaudeCliVendorAdapter implements CliVendorAdapterInterface
             '-p',
             '--tools', '',
             '--strict-mcp-config',
-            '--bare',
+            ...($this->subscription ? ['--setting-sources', ''] : ['--bare']),
             '--no-session-persistence',
         ];
 
@@ -77,6 +81,12 @@ final class ClaudeCliVendorAdapter implements CliVendorAdapterInterface
             $arguments[] = 'json';
         }
 
+        $schema = $options['json_schema'] ?? null;
+        if (is_string($schema) && $schema !== '') {
+            $arguments[] = '--json-schema';
+            $arguments[] = $schema;
+        }
+
         $timeout = isset($options['timeout']) && is_numeric($options['timeout'])
             ? (float) $options['timeout']
             : null;
@@ -97,11 +107,7 @@ final class ClaudeCliVendorAdapter implements CliVendorAdapterInterface
         // The CLI may exit non-zero yet still emit a structured result (e.g.
         // "Not logged in"). Prefer the JSON's own error message when present.
         if (is_array($data) && ($data['is_error'] ?? false) === true) {
-            $message = is_string($data['result'] ?? null) && $data['result'] !== ''
-                ? $data['result']
-                : 'claude CLI reported an error.';
-
-            throw new \RuntimeException("claude CLI error: {$message}");
+            throw $this->classifyError(is_string($data['result'] ?? null) ? $data['result'] : '');
         }
 
         if (!$result->isSuccess() && !is_array($data)) {
@@ -117,6 +123,10 @@ final class ClaudeCliVendorAdapter implements CliVendorAdapterInterface
         }
 
         $content = is_string($data['result'] ?? null) ? $data['result'] : '';
+        if (is_array($data['structured_output'] ?? null)) {
+            $content = json_encode($data['structured_output'], JSON_THROW_ON_ERROR);
+        }
+
         $resolvedModel = is_string($data['model'] ?? null) && $data['model'] !== '' ? $data['model'] : $model;
 
         return new Response(
@@ -382,11 +392,7 @@ final class ClaudeCliVendorAdapter implements CliVendorAdapterInterface
     private function parseResultEvent(array $event, string $model, array &$carry): Response
     {
         if (($event['is_error'] ?? false) === true) {
-            $message = is_string($event['result'] ?? null) && $event['result'] !== ''
-                ? $event['result']
-                : 'claude CLI reported an error.';
-
-            throw new \RuntimeException("claude CLI error: {$message}");
+            throw $this->classifyError(is_string($event['result'] ?? null) ? $event['result'] : '');
         }
 
         // The result event restates the full text; only use it as a fallback when
@@ -401,6 +407,27 @@ final class ClaudeCliVendorAdapter implements CliVendorAdapterInterface
             model: is_string($event['model'] ?? null) && $event['model'] !== '' ? $event['model'] : $model,
             usage: $this->extractUsage(is_array($event['usage'] ?? null) ? $event['usage'] : null),
         );
+    }
+
+    private function classifyError(string $text): \RuntimeException
+    {
+        if (!$this->subscription) {
+            $message = $text !== '' ? $text : 'claude CLI reported an error.';
+
+            return new \RuntimeException("claude CLI error: {$message}");
+        }
+
+        if (preg_match('/not logged in|please run \/login|invalid api key|authentication/i', $text) === 1) {
+            return new CliAuthException('Claude');
+        }
+
+        if (preg_match('/usage limit|limit reached|rate limit/i', $text) === 1) {
+            $resetsAt = preg_match('/\|(\d{9,11})$/', $text, $matches) === 1 ? (int) $matches[1] : null;
+
+            return new PlanLimitException('Claude', $resetsAt);
+        }
+
+        return new \RuntimeException('Claude CLI reported an error.');
     }
 
     /**

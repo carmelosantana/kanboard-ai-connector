@@ -9,6 +9,7 @@ use CarmeloSantana\PHPAgents\Contract\MessageInterface;
 use CarmeloSantana\PHPAgents\Contract\StructuredStreaming;
 use CarmeloSantana\PHPAgents\Contract\ToolInterface;
 use CarmeloSantana\PHPAgents\Enum\ProviderFinishReason;
+use CarmeloSantana\PHPAgents\Exception\ProviderException;
 use CarmeloSantana\PHPAgents\Provider\Internal\StructuredStream;
 use CarmeloSantana\PHPAgents\Provider\Internal\TokenCount;
 use CarmeloSantana\PHPAgents\Provider\Stream\Finish;
@@ -16,8 +17,8 @@ use CarmeloSantana\PHPAgents\Provider\Stream\ReasoningDelta;
 use CarmeloSantana\PHPAgents\Provider\Stream\StreamEvent;
 use CarmeloSantana\PHPAgents\Provider\Stream\TextDelta;
 use CarmeloSantana\PHPAgents\Provider\Stream\Tick;
-use CarmeloSantana\PHPAgents\Provider\Stream\ToolInputDelta;
 use CarmeloSantana\PHPAgents\Provider\Stream\ToolArguments;
+use CarmeloSantana\PHPAgents\Provider\Stream\ToolInputDelta;
 use CarmeloSantana\PHPAgents\Provider\Stream\ToolInputEnd;
 use CarmeloSantana\PHPAgents\Provider\Stream\ToolInputStart;
 use CarmeloSantana\PHPAgents\Tool\ToolCall;
@@ -77,6 +78,7 @@ class OpenAICompatibleProvider extends AbstractProvider implements StructuredStr
                 $result?->model,
                 $result === null ? $this->usageAfterParseFailure($data['usage'] ?? null) : $result->usage,
                 $result->finishReason ?? ProviderFinishReason::Error,
+                $result === null ? null : true,
             );
         }
     }
@@ -107,23 +109,37 @@ class OpenAICompatibleProvider extends AbstractProvider implements StructuredStr
             'headers' => $this->headers(),
             'json' => $payload,
         ]);
-        $response = $responseId = $usage = null;
+        $response = $responseId = $usage = $parser = null;
         $finished = false;
         $start = $this->startClock();
 
         try {
             $response = $this->httpClient->request('POST', "{$this->baseUrl}/chat/completions", $requestOptions);
-            foreach (self::cancelOnAbandon($response, $this->readStreamEvents($response, $usage, $responseId)) as $event) {
+            $parser = new SseStreamParser(
+                $this->httpClient,
+                $response,
+                SseStreamParser::DEFAULT_MAX_LINE_BYTES,
+                $this->requestLimits->tickInterval,
+                $this->requestLimits->idleTimeout,
+            );
+            foreach (self::cancelOnAbandon($response, $this->readStreamEvents($parser, $usage, $responseId)) as $event) {
                 if ($event instanceof Finish) {
                     $finished = true;
-                    $this->reportCompletionUsage($operation, $start, $response, $responseId, $event->model, $event->usage, $event->reason);
+                    $this->reportCompletionUsage($operation, $start, $response, $responseId, $event->model, $event->usage, $event->reason, $event->complete);
                 }
 
                 yield $event;
             }
         } finally {
             if (!$finished) {
-                $this->reportCompletionUsage($operation, $start, $response, $responseId, null, $usage, ProviderFinishReason::Error);
+                foreach ($parser?->heldPayloads() ?? [] as $payload) {
+                    try {
+                        $usage = $this->mergeStreamUsage($usage, $payload);
+                    } catch (\Throwable) {
+                        // Skip malformed usage and preserve any original stream exception.
+                    }
+                }
+                $this->reportCompletionUsage($operation, $start, $response, $responseId, null, $usage, ProviderFinishReason::Error, false);
             }
         }
     }
@@ -136,6 +152,7 @@ class OpenAICompatibleProvider extends AbstractProvider implements StructuredStr
         ?string $model,
         ?Usage $usage,
         ProviderFinishReason $reason,
+        ?bool $complete,
     ): void {
         $durationMs = $this->elapsedMs($start);
         $requestedModel = $this->getModel();
@@ -151,6 +168,7 @@ class OpenAICompatibleProvider extends AbstractProvider implements StructuredStr
             finishReason: $reason,
             durationMs: $durationMs,
             failed: $failed,
+            complete: $complete,
         ));
     }
 
@@ -191,7 +209,7 @@ class OpenAICompatibleProvider extends AbstractProvider implements StructuredStr
      *
      * @return \Generator<int, StreamEvent, mixed, void>
      */
-    private function readStreamEvents(ResponseInterface $response, ?Usage &$usage, ?string &$responseId): \Generator
+    private function readStreamEvents(SseStreamParser $parser, ?Usage &$usage, ?string &$responseId): \Generator
     {
         // Each chunk's choices[0].delta may carry, in this order of yielding:
         //   reasoning | reasoning_content | thinking → ReasoningDelta
@@ -201,10 +219,12 @@ class OpenAICompatibleProvider extends AbstractProvider implements StructuredStr
         //                                              a new id opens a call (ToolInputStart), and
         //                                              each argument fragment yields ToolInputDelta
         // choices[0].finish_reason ends the message. On a tool-use finish every open call yields
-        // ToolInputEnd in the order the calls opened. The single Finish waits for usage: it is
-        // yielded on the first chunk from the finish chunk onward that carries `usage` (OpenAI
-        // sends it in a separate chunk with empty choices), else at the end of the stream.
-        // A stream that ends without a finish_reason yields Finish(Error).
+        // ToolInputEnd in the order the calls opened. Finish waits for usage: it is yielded,
+        // complete, on the first chunk from the finish chunk onward that carries `usage`, else at
+        // the end of the stream, complete when [DONE] was read.
+        // A stream that ends without a finish_reason yields Finish(Error). An `error` frame read
+        // before the Finish throws ProviderException::streamError(), as Anthropic's error event
+        // does, after taking any usage it carries.
         /** @var array<int, array{id: string, name: string, arguments: string}> $calls position → call */
         $calls = [];
         /** @var array<int, int> $openCallAt provider index → position of the call open there */
@@ -218,14 +238,6 @@ class OpenAICompatibleProvider extends AbstractProvider implements StructuredStr
         /** @var array{reason: ProviderFinishReason, raw: string}|null $finish */
         $finish = null;
 
-        $parser = new SseStreamParser(
-            $this->httpClient,
-            $response,
-            SseStreamParser::DEFAULT_MAX_LINE_BYTES,
-            $this->requestLimits->tickInterval,
-            $this->requestLimits->idleTimeout,
-        );
-
         foreach ($parser->events() as $json) {
             if ($json instanceof Tick) {
                 yield $json;
@@ -233,10 +245,22 @@ class OpenAICompatibleProvider extends AbstractProvider implements StructuredStr
                 continue;
             }
 
+            // An in-band error frame ({"error": {...}}) ends the stream with an exception, finished or not.
+            if (is_array($json['error'] ?? null)) {
+                // Usage on the error frame still reaches the usage report.
+                $usage = $this->mergeStreamUsage($usage, $json);
+                $error = $json['error'];
+                $type = $error['type'] ?? $error['code'] ?? 'error';
+
+                throw ProviderException::streamError(
+                    is_scalar($type) ? (string) $type : 'error',
+                    is_scalar($error['message'] ?? null) ? (string) $error['message'] : 'unknown stream error',
+                );
+            }
+
             $model = is_string($json['model'] ?? null) && $json['model'] !== '' ? $json['model'] : $model;
             $responseId = is_string($json['id'] ?? null) && $json['id'] !== '' ? $json['id'] : $responseId;
-            $chunkUsage = $this->streamChunkUsage($json);
-            $usage = $chunkUsage ?? $usage;
+            $usage = $this->mergeStreamUsage($usage, $json);
 
             if ($finish === null) {
                 $choice = $json['choices'][0] ?? [];
@@ -312,16 +336,18 @@ class OpenAICompatibleProvider extends AbstractProvider implements StructuredStr
                 }
             }
 
-            if ($finish !== null && $chunkUsage !== null) {
-                yield new Finish($finish['reason'], $finish['raw'], $usage, $model);
+            // Usage from the finish chunk onward is the last frame before [DONE]: the message is complete.
+            if ($finish !== null && $this->streamChunkUsage($json) !== null) {
+                yield new Finish($finish['reason'], $finish['raw'], $usage, $model, complete: true);
 
                 return;
             }
         }
 
+        $complete = $parser->sawDone();
         yield $finish === null
-            ? new Finish(ProviderFinishReason::Error, usage: $usage, model: $model)
-            : new Finish($finish['reason'], $finish['raw'], $usage, $model);
+            ? new Finish(ProviderFinishReason::Error, usage: $usage, model: $model, complete: $complete)
+            : new Finish($finish['reason'], $finish['raw'], $usage, $model, complete: $complete);
     }
 
     /**
@@ -375,7 +401,7 @@ class OpenAICompatibleProvider extends AbstractProvider implements StructuredStr
     {
         $this->logger?->debug('The response opened more than {max} tool calls; it is abandoned', ['max' => RequestLimits::MAX_TOOL_CALLS_PER_RESPONSE]);
 
-        return new Finish(ProviderFinishReason::Error, 'tool_call_overflow', $usage, $model);
+        return new Finish(ProviderFinishReason::Error, 'tool_call_overflow', $usage, $model, complete: false);
     }
 
     /**
@@ -393,8 +419,7 @@ class OpenAICompatibleProvider extends AbstractProvider implements StructuredStr
     }
 
     /**
-     * The usage a streamed chunk carries, or null. A subclass reads a server's own
-     * usage fields here; the Finish waits for the first chunk where this is not null.
+     * The usage a streamed chunk carries, or null. Subclasses can read server-specific usage fields.
      *
      * @param array<mixed> $json
      */
@@ -403,34 +428,65 @@ class OpenAICompatibleProvider extends AbstractProvider implements StructuredStr
         return is_array($json['usage'] ?? null) ? $this->parseUsage($json['usage']) : null;
     }
 
+    /** @param array<mixed> $json */
+    private function mergeStreamUsage(?Usage $previous, array $json): ?Usage
+    {
+        $chunkUsage = $this->streamChunkUsage($json);
+        $rawUsage = $json['usage'] ?? null;
+        if ($previous === null || !is_array($rawUsage)) {
+            return $chunkUsage ?? $previous;
+        }
+
+        return $this->mergeUsageCounts($rawUsage, $previous, $chunkUsage);
+    }
+
     /**
      * Normalised usage from an OpenAI chat `usage` object, for chat() and streaming.
      * prompt_tokens already counts cached input and completion_tokens already counts
      * reasoning; the cached and reasoning figures come from the *_details objects.
      * totalTokens is the provider's total, else prompt + completion. Null when the
-     * payload has no token counts.
+     * payload has no prompt, completion or total count, or its derived total overflows.
      *
      * @param array<mixed> $usage
      */
     protected function parseUsage(array $usage): ?Usage
     {
+        return $this->mergeUsageCounts($usage);
+    }
+
+    /** @param array<mixed> $usage */
+    private function mergeUsageCounts(array $usage, ?Usage $previous = null, ?Usage $chunkUsage = null): ?Usage
+    {
         $count = TokenCount::from(...);
         $prompt = $count($usage['prompt_tokens'] ?? null);
         $completion = $count($usage['completion_tokens'] ?? null);
         $total = $count($usage['total_tokens'] ?? null);
-        $cached = $count($usage['prompt_tokens_details']['cached_tokens'] ?? null);
+        $cacheRead = $count($usage['prompt_tokens_details']['cached_tokens'] ?? null);
         $reasoning = $count($usage['completion_tokens_details']['reasoning_tokens'] ?? null);
 
         if ($prompt === null && $completion === null && $total === null) {
-            return null;
+            if ($previous === null || ($cacheRead === null && $reasoning === null)) {
+                return $chunkUsage ?? $previous;
+            }
+        }
+
+        $mergedPrompt = $prompt ?? $previous->promptTokens ?? 0;
+        $mergedCompletion = $completion ?? $previous->completionTokens ?? 0;
+        if ($total === null && ($prompt !== null || $completion !== null)) {
+            if ($mergedPrompt > PHP_INT_MAX - $mergedCompletion) {
+                return $previous;
+            }
+
+            $total = $mergedPrompt + $mergedCompletion;
         }
 
         return new Usage(
-            promptTokens: $prompt ?? 0,
-            completionTokens: $completion ?? 0,
-            totalTokens: $total ?? ($prompt ?? 0) + ($completion ?? 0),
-            cacheReadTokens: $cached,
-            reasoningTokens: $reasoning,
+            promptTokens: $mergedPrompt,
+            completionTokens: $mergedCompletion,
+            totalTokens: $total ?? $previous->totalTokens ?? 0,
+            cacheReadTokens: $cacheRead ?? $previous?->cacheReadTokens,
+            cacheWriteTokens: $chunkUsage->cacheWriteTokens ?? $previous?->cacheWriteTokens,
+            reasoningTokens: $reasoning ?? $previous?->reasoningTokens,
         );
     }
 
