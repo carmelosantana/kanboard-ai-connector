@@ -2,6 +2,12 @@
 
 All notable changes to AiConnector will be documented here.
 
+## 1.10.2 — 2026-12-07
+
+### Changed
+- Updated `php-agents` from 0.22.0 to 0.24.2 and refreshed the locked Symfony HTTP client packages.
+- CI now verifies Kanboard 1.2.58 on PHP 8.4, 8.5, and 8.6.
+
 ## 1.10.1 — 2026-12-01
 
 ### Fixed
