@@ -95,7 +95,7 @@ class Plugin extends Base
 
     public function getPluginVersion(): string
     {
-        return '1.10.1';
+        return '1.10.2';
     }
 
     public function getPluginHomepage(): string
