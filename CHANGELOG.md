@@ -2,6 +2,10 @@
 
 All notable changes to AiConnector will be documented here.
 
+## 1.10.3 — 2026-12-11
+
+- The settings sidebar marks AI Connector as the current page.
+
 ## 1.10.2 — 2026-12-07
 
 ### Changed
