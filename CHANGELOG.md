@@ -2,6 +2,10 @@
 
 All notable changes to AiConnector will be documented here.
 
+## Unreleased
+
+- Replaying the MySQL migration no longer fails on the existing attempt cleanup index.
+
 ## 1.10.3 — 2026-12-11
 
 - The settings sidebar marks AI Connector as the current page.
