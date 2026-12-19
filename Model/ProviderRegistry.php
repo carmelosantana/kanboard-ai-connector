@@ -355,6 +355,95 @@ class ProviderRegistry extends Base
         return null;
     }
 
+    // ── Profile writes ────────────────────────────────────────────────────────
+
+    /**
+     * Adds a profile, or replaces the one called $id (an empty or unknown id adds one). Blank
+     * label and model take the provider's defaults, and the first profile becomes the default.
+     *
+     * A stored key belongs to the endpoint it was entered for, so it is cleared when the
+     * provider or the base URL host changes and no new key is given.
+     *
+     * @param string $newKey the key to store; '' keeps the stored one
+     * @return array{id: string, key_cleared: bool}
+     * @throws \InvalidArgumentException on an unsupported provider or a malformed base URL
+     * @throws UnsafeUrlException when the SSRF guard refuses the address
+     */
+    public function saveProfile(string $id, string $provider, string $label, string $model, string $baseUrl, string $newKey = '', bool $removeKey = false): array
+    {
+        if (! array_key_exists($provider, self::PROVIDERS)) {
+            throw new \InvalidArgumentException(t('Unsupported provider type.'));
+        }
+        if (! self::isValidBaseUrl($baseUrl)) {
+            throw new \InvalidArgumentException(t('The base URL must be an http:// or https:// address with a host.'));
+        }
+        // SSRF guard: the URL this profile's requests would go to must pass the
+        // allow-list and private-network rules (checked after DNS resolution).
+        if (in_array($provider, self::BASE_URL_PROVIDERS, true)) {
+            UrlGuard::fromConfig($this->configModel)->check($this->effectiveBaseUrl($provider, $baseUrl));
+        }
+        if ($model === '') {
+            $model = self::DEFAULT_MODELS[$provider] ?? '';
+        }
+        if ($label === '') {
+            $label = self::PROVIDERS[$provider];
+        }
+
+        $profiles = $this->getProfiles();
+        $previous = $id !== '' ? $this->findProfile($id) : null;
+        if ($previous === null) {
+            $id = 'p_' . substr(hash('sha256', $label . '|' . count($profiles) . '|' . microtime()), 0, 8);
+        }
+
+        $struct = ['id' => $id, 'label' => $label, 'provider' => $provider, 'model' => $model, 'base_url' => $baseUrl,
+            'available' => (bool) ($previous['available'] ?? false)];
+
+        // Upsert into the profiles list.
+        $index = array_search($id, array_column($profiles, 'id'), true);
+        $profiles[$index === false ? count($profiles) : $index] = $struct;
+        $this->saveSetting(self::PROFILES_KEY, json_encode($profiles));
+
+        $keyCleared = false;
+        if ($removeKey) {
+            if ($previous !== null && $this->hasStoredKey($id)) {
+                $this->saveSetting(self::KEY_PREFIX . $id, '');
+            }
+        } elseif ($newKey !== '') {
+            $this->saveSetting(self::KEY_PREFIX . $id, $newKey);
+        } elseif ($previous !== null
+            && self::endpoint($previous['provider'], $previous['base_url']) !== self::endpoint($provider, $baseUrl)
+            && $this->hasStoredKey($id)) {
+            $this->saveSetting(self::KEY_PREFIX . $id, '');
+            $keyCleared = true;
+        }
+
+        // First profile becomes the default.
+        if ($this->getDefaultProfileId() === '') {
+            $this->saveSetting(self::DEFAULT_KEY, $id);
+        }
+        return ['id' => $id, 'key_cleared' => $keyCleared];
+    }
+
+    /** Makes $id the default profile; false when there is no such profile. */
+    public function setDefault(string $id): bool
+    {
+        if ($this->findProfile($id) === null) {
+            return false;
+        }
+        $this->saveSetting(self::DEFAULT_KEY, $id);
+        return true;
+    }
+
+    /**
+     * ConfigModel::get() reads through a memoryCache proxy that save() does NOT invalidate:
+     * flush, so later reads in this request see the write.
+     */
+    private function saveSetting(string $option, string $value): void
+    {
+        $this->configModel->save([$option => $value]);
+        $this->memoryCache->flush();
+    }
+
     /** Whether aiconnector_key_<id> is non-empty. */
     public function hasStoredKey(string $id): bool
     {
@@ -444,6 +533,17 @@ class ProviderRegistry extends Base
     {
         $clone = clone $this;
         $clone->attribution = $attribution;
+        return $clone;
+    }
+
+    /** Total seconds structured() may take; null keeps the provider's own limit. */
+    private ?float $maxDuration = null;
+
+    /** A copy of this registry whose structured() requests end after $seconds in total. */
+    public function withMaxDuration(float $seconds): static
+    {
+        $clone = clone $this;
+        $clone->maxDuration = $seconds;
         return $clone;
     }
 
@@ -556,7 +656,7 @@ class ProviderRegistry extends Base
             $this->attribution = $attribution;
         }
         $mapped   = MessageMapper::toPhpAgents($messages);
-        $raw      = self::downloadCapped($provider)->structured($mapped, $schema);
+        $raw      = $this->limited($provider)->structured($mapped, $schema);
         [$outcome, $decoded] = StructuredDecoder::document($raw);
         if ($outcome === 'output_too_large') {
             $this->logger->info('[AiConnector] structured: output_too_large');
@@ -567,10 +667,10 @@ class ProviderRegistry extends Base
     /**
      * $provider with its download limited to StructuredDecoder::MAX_RESPONSE_BYTES (its own
      * limit when that is lower), every other limit kept: an oversized body fails in transport
-     * before anything is decoded, as on AiStream's blocking path. A provider that is not an
-     * AbstractProvider takes no limits.
+     * before anything is decoded, as on AiStream's blocking path. withMaxDuration() shortens its
+     * total time. A provider that is not an AbstractProvider takes no limits.
      */
-    private static function downloadCapped(ProviderInterface $provider): ProviderInterface
+    private function limited(ProviderInterface $provider): ProviderInterface
     {
         if (! $provider instanceof AbstractProvider) {
             return $provider;
@@ -579,7 +679,7 @@ class ProviderRegistry extends Base
         $cap = StructuredDecoder::MAX_RESPONSE_BYTES;
         return $provider->withRequestLimits(new RequestLimits(
             idleTimeout: $l->idleTimeout,
-            maxDuration: $l->maxDuration,
+            maxDuration: $this->maxDuration ?? $l->maxDuration,
             maxResponseBytes: $l->maxResponseBytes > 0 ? min($l->maxResponseBytes, $cap) : $cap,
             maxRedirects: $l->maxRedirects,
             tickInterval: $l->tickInterval,
