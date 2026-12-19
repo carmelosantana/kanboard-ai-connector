@@ -2,7 +2,7 @@
 
 All notable changes to AiConnector will be documented here.
 
-## 1.11.0 — Unreleased
+## 1.11.0 — 2026-12-19
 
 ### Added
 - **MCP tools for app admins.** With McpServer 0.7.0 or later, agents can read the AI setup (`aiconnector_profiles`), list a provider's models or test a profile (`aiconnector_check`), and add or edit profiles, set the default and assign models (`aiconnector_manage`). No tool accepts or returns an API key, and none accepts a server address.
