@@ -171,7 +171,7 @@ With McpServer 0.7.0 or later, agents signed in as an app admin get three tools 
 | Tool | Actions | Notes |
 |---|---|---|
 | `aiconnector_profiles` | `list`, `routing` | Reads the setup. Read-only tokens may call it. |
-| `aiconnector_check` | `models`, `test` | Contacts the provider. `test` is a real AI request: it counts against the caller's hourly AI limit and stops after 45 seconds. |
+| `aiconnector_check` | `models`, `test` | Contacts the provider. `test` is a real AI request: it counts against the caller's hourly AI limit and stops after 30 seconds. |
 | `aiconnector_manage` | `create`, `update`, `set_default`, `assign_model` | `set_default` and `assign_model` refuse a profile that has no key. |
 
 - No tool accepts or returns an API key. `create` returns the settings page where a person enters it.

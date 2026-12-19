@@ -523,7 +523,7 @@ class McpAdminTest extends Base
         return self::reply(['id' => 'r', 'model' => 'm', 'choices' => [['message' => ['role' => 'assistant', 'content' => $content], 'finish_reason' => 'stop']]]);
     }
 
-    /** Catches: the 45 s total being dropped, the request not counting in the quota, or model output being returned. */
+    /** Catches: the 30 s total dropped or raised past the 35 s the official image gives a worker, the request not counting in the quota, or model output being returned. */
     public function testTestSendsOneCappedCountedRequest(): void
     {
         $this->seedProfiles([self::profile('a', 'openai')], 'a');
@@ -535,7 +535,7 @@ class McpAdminTest extends Base
         $this->assertIsInt($out['duration_ms']);
         $this->assertStringNotContainsString('model-output', json_encode($out));
         $this->assertCount(1, $this->requests);
-        $this->assertSame(45.0, $this->requests[0]['options']['max_duration']);
+        $this->assertSame(30.0, $this->requests[0]['options']['max_duration']);
         $this->assertSame(1, (new AiQuota($this->container))->usedThisHour(1));
     }
 

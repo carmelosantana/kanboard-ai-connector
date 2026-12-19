@@ -16,8 +16,8 @@ use Kanboard\Core\Base;
  */
 final class McpAdmin extends Base
 {
-    /** Seconds a test may take: under the 60 s an MCP call may hold its request. */
-    private const TEST_SECONDS = 45.0;
+    /** Seconds a test may take: the official Kanboard image ends a request after 35 s, and the caller would get a 504. */
+    private const TEST_SECONDS = 30.0;
     /** Most plugin assignments and broken assignments routing returns. */
     private const MAX_ASSIGNMENTS = 100;
     private const LEVELS = ['plugin' => 'plugins', 'feature' => 'features'];
