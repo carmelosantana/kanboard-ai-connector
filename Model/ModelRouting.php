@@ -98,6 +98,26 @@ final class ModelRouting
         return $errors;
     }
 
+    /**
+     * Changes one assignment and leaves every other one alone, broken ones included. An empty
+     * $profileId unsets it.
+     *
+     * @param string $level 'plugins' or 'features'
+     * @return array<string,string> errors by key, empty when saved
+     */
+    public function assign(string $level, string $target, string $profileId, array $features, array $profileIds): array
+    {
+        [$errors, $clean] = $this->validate([$level => [$target => $profileId]], $features, $profileIds);
+        if ($errors === []) {
+            $assignments = $this->assignments();
+            unset($assignments[$level][$target]);
+            $assignments[$level] += $clean[$level];
+            $this->container['configModel']->save([self::CONFIG_KEY => json_encode($assignments)]);
+            $this->container['memoryCache']->flush();
+        }
+        return $errors;
+    }
+
     /** The project's profile id, or '' for "use the suite's settings". */
     public function projectProfile(int $projectId): string
     {

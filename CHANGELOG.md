@@ -2,6 +2,16 @@
 
 All notable changes to AiConnector will be documented here.
 
+## 1.11.0 — 2026-12-19
+
+### Added
+- **MCP tools for app admins.** With McpServer 0.7.0 or later, agents can read the AI setup (`aiconnector_profiles`), list a provider's models or test a profile (`aiconnector_check`), and add or edit profiles, set the default and assign models (`aiconnector_manage`). No tool accepts or returns an API key, and none accepts a server address.
+- `ModelCatalog::listModels()` asks a profile's provider which models it offers.
+- `ProviderRegistry::saveProfile()`, `setDefault()` and `withMaxDuration()`, and `ModelRouting::assign()`. The settings page uses the first two.
+
+### Fixed
+- Replaying the MySQL migration no longer fails on the existing attempt cleanup index.
+
 ## 1.10.3 — 2026-12-11
 
 - The settings sidebar marks AI Connector as the current page.

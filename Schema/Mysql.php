@@ -54,5 +54,15 @@ function version_3($pdo)
 function version_4($pdo)
 {
     // reserve() prunes old attempts by created_at on every call.
-    $pdo->exec('CREATE INDEX aiconnector_attempts_created_idx ON aiconnector_attempts(created_at)');
+    if (!has_index($pdo, 'aiconnector_attempts', 'aiconnector_attempts_created_idx')) {
+        $pdo->exec('CREATE INDEX aiconnector_attempts_created_idx ON aiconnector_attempts(created_at)');
+    }
+}
+
+function has_index($pdo, string $table, string $index): bool
+{
+    $st = $pdo->prepare('SELECT 1 FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND INDEX_NAME = ?');
+    $st->execute([$table, $index]);
+
+    return $st->fetchColumn() !== false;
 }

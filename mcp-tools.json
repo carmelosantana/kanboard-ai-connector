@@ -1,0 +1,62 @@
+{
+    "plugin": "AiConnector",
+    "version": "1.11.0",
+    "tools": [
+        {
+            "name": "aiconnector_profiles",
+            "title": "AI Connector profiles",
+            "description": "Read the AI Connector setup in Kanboard: list AI provider profiles with their model, default and key state, or show the routing that decides which profile each AI feature uses. Use it to find a profile_id before aiconnector_check or aiconnector_manage. App admins only. Never returns API keys.",
+            "profiles": ["admin"],
+            "readTokens": true,
+            "annotations": {"readOnlyHint": true},
+            "argumentSchemas": {
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Default 50."},
+                "offset": {"type": "integer", "minimum": 0}
+            },
+            "actions": [
+                {"name": "list", "handler": "listProfiles", "params": {"required": [], "optional": ["limit", "offset"]}, "errors": []},
+                {"name": "routing", "handler": "showRouting", "params": {"required": [], "optional": ["limit", "offset"]}, "errors": []}
+            ]
+        },
+        {
+            "name": "aiconnector_check",
+            "title": "AI Connector provider check",
+            "description": "Contact an AI Connector profile's provider to list the models it offers or test the connection. Use models before choosing a model id, and test after a key or model change. A test is a real AI request: it may cost money and counts against your hourly AI limit. App admins only.",
+            "profiles": ["admin"],
+            "annotations": {"readOnlyHint": false},
+            "argumentSchemas": {
+                "profile_id": {"type": "string", "maxLength": 64, "description": "The id from aiconnector_profiles list."},
+                "search": {"type": "string", "maxLength": 100, "description": "Only model ids or names containing this text."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Default 50."},
+                "offset": {"type": "integer", "minimum": 0}
+            },
+            "actions": [
+                {"name": "models", "handler": "listModels", "params": {"required": ["profile_id"], "optional": ["search", "limit", "offset"]}, "errors": []},
+                {"name": "test", "handler": "testProfile", "params": {"required": ["profile_id"], "optional": []}, "errors": []}
+            ]
+        },
+        {
+            "name": "aiconnector_manage",
+            "title": "AI Connector setup",
+            "description": "Create or update an AI Connector provider profile, set the default profile, or assign a model profile to one plugin or AI feature. Never send an API key. A person enters keys and new server addresses in Kanboard at the returned settings_url. App admins only. To read the setup, use aiconnector_profiles.",
+            "profiles": ["admin"],
+            "annotations": {"readOnlyHint": false},
+            "argumentSchemas": {
+                "profile_id": {"type": "string", "maxLength": 64, "description": "The id from aiconnector_profiles list. For assign_model, empty means inherit."},
+                "provider": {"type": "string", "enum": ["anthropic", "openai", "openai_responses", "grok", "gemini", "mistral", "ollama"]},
+                "label": {"type": "string", "maxLength": 100},
+                "model": {"type": "string", "maxLength": 191, "description": "Exact model id. Blank uses the provider's default."},
+                "server_from": {"type": "string", "maxLength": 64, "description": "Profile id of the same provider whose server address to reuse. Omit for the provider's own."},
+                "level": {"type": "string", "enum": ["plugin", "feature"]},
+                "target": {"type": "string", "maxLength": 64, "description": "Plugin name or feature id from aiconnector_profiles routing."}
+            },
+            "actions": [
+                {"name": "create", "handler": "createProfile", "params": {"required": ["provider", "label"], "optional": ["model", "server_from"]}, "errors": []},
+                {"name": "update", "handler": "updateProfile", "params": {"required": ["profile_id"], "optional": ["label", "model"]}, "errors": []},
+                {"name": "set_default", "handler": "setDefaultProfile", "params": {"required": ["profile_id"], "optional": []}, "errors": []},
+                {"name": "assign_model", "handler": "assignModel", "params": {"required": ["level", "target", "profile_id"], "optional": []}, "errors": []}
+            ]
+        }
+    ],
+    "errors": {}
+}

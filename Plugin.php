@@ -4,6 +4,7 @@ namespace Kanboard\Plugin\AiConnector;
 
 use Kanboard\Core\Plugin\Base;
 use Kanboard\Core\Security\Role;
+use Kanboard\Plugin\AiConnector\Model\McpAdmin;
 
 /**
  * AiConnector — universal multi-provider AI backend for the Kanboard suite.
@@ -78,6 +79,22 @@ class Plugin extends Base
         $this->hook->on('template:project:sidebar', ['template' => 'AiConnector:project/sidebar']);
     }
 
+    /** Local handlers for mcp-tools.json, read by McpServer. */
+    public function getMcpHandlers(): array
+    {
+        $admin = new McpAdmin($this->container);
+        return [
+            'listProfiles' => $admin->listProfiles(...),
+            'showRouting' => $admin->showRouting(...),
+            'listModels' => $admin->listModels(...),
+            'testProfile' => $admin->testProfile(...),
+            'createProfile' => $admin->createProfile(...),
+            'updateProfile' => $admin->updateProfile(...),
+            'setDefaultProfile' => $admin->setDefaultProfile(...),
+            'assignModel' => $admin->assignModel(...),
+        ];
+    }
+
     public function getPluginName(): string
     {
         return 'AiConnector';
@@ -95,7 +112,7 @@ class Plugin extends Base
 
     public function getPluginVersion(): string
     {
-        return '1.10.3';
+        return '1.11.0';
     }
 
     public function getPluginHomepage(): string
