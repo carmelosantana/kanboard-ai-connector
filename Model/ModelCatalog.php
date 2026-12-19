@@ -6,6 +6,10 @@ use Kanboard\Core\Base;
 
 use CarmeloSantana\PHPAgents\Context\TokenCounterFactory;
 use CarmeloSantana\PHPAgents\Config\ModelDefinition;
+use CarmeloSantana\PHPAgents\Provider\AbstractProvider;
+use CarmeloSantana\PHPAgents\Provider\RequestLimits;
+use CarmeloSantana\PHPAgents\Security\UntrustedText;
+use Symfony\Contracts\HttpClient\HttpClientInterface;
 
 /**
  * ModelCatalog — public PHP API for model context-window discovery + token
@@ -16,13 +20,14 @@ use CarmeloSantana\PHPAgents\Config\ModelDefinition;
  * curated ModelContextTable -> global default 8192.
  *
  * Token counting reuses php-agents TokenCounterFactory (heuristic-only; no
- * tiktoken dependency). All public methods are non-throwing.
+ * tiktoken dependency). All public methods are non-throwing, except listModels().
  *
  * php-agents timing: TokenCounterFactory is referenced only inside method bodies
  * reached at request time, never at class-load, mirroring ProviderRegistry.
  *
- * Secrets: ModelCatalog only touches the keyless Ollama live path. It never
- * reads, logs, or emits an API key.
+ * Secrets: discovery only touches the keyless Ollama live path. listModels() reads
+ * the profile's key only to take it out of the provider's text; no key is logged or
+ * returned.
  *
  * @package Kanboard\Plugin\AiConnector\Model
  * @author  Carmelo Santana
@@ -37,6 +42,12 @@ class ModelCatalog extends Base
 
     /** Default output-token headroom reserved by getInputBudget(). */
     public const DEFAULT_RESERVE = 1024;
+
+    /** Longest model id or name listModels() returns, in characters. */
+    public const MAX_TEXT = 191;
+
+    /** Most bytes listModels() reads from a provider (per page, for Anthropic). */
+    private const MAX_MODELS_BYTES = 2_097_152;
 
     /** In-request memo, keyed by resolved profile id ('' -> '(default)'). */
     private array $memo = [];
@@ -137,6 +148,84 @@ class ModelCatalog extends Base
         $window  = $this->getContextWindow($profileId);
         $reserve = min(max(0, $reserveOutputTokens), intdiv($window, 2));
         return max(0, $window - $reserve);
+    }
+
+    /**
+     * The models the profile's provider offers, asked live. `source` is `built_in_list` when the
+     * provider did not answer and php-agents returned its own list (Anthropic only); any other
+     * failure is an empty list. A context window is null unless the provider reported it. Ids and
+     * names are outside text: cleaned, cut to MAX_TEXT, with the profile's keys taken out.
+     *
+     * Sends one request, or one per page for Anthropic (at most 10, 5 s each). Writes nothing.
+     *
+     * @return array{source: string, models: list<array{id:string,name:string,context_window:?int}>}
+     * @throws \RuntimeException for an unknown profile
+     * @throws UnsafeUrlException when the SSRF guard refuses the address
+     */
+    public function listModels(string $profileId, ?ProviderRegistry $registry = null): array
+    {
+        $registry ??= new ProviderRegistry($this->container);
+        $profile = $registry->findProfile($profileId) ?? throw new \RuntimeException('[AiConnector] Unknown provider profile.');
+
+        $builtIn = false;
+        if ($profile['provider'] === ProviderRegistry::PROVIDER_OLLAMA) {
+            $found = array_map(static fn (string $name): array => [$name, $name, null], $this->ollamaTags($profile));
+        } else {
+            $provider = $registry->buildProvider($profileId);
+            if ($provider instanceof AbstractProvider) {
+                $seconds = $profile['provider'] === ProviderRegistry::PROVIDER_ANTHROPIC ? 5.0 : 20.0;
+                $provider = $provider->withRequestLimits(new RequestLimits(
+                    idleTimeout: $seconds,
+                    maxDuration: $seconds,
+                    maxResponseBytes: self::MAX_MODELS_BYTES,
+                ));
+            }
+            $found = [];
+            foreach ($provider->models() as $m) {
+                $builtIn = $builtIn || $m->metadataSource === 'static-fallback';
+                $found[] = [$m->id, $m->name, ($m->fieldSources['contextWindow'] ?? '') === 'provider-api' ? $m->contextWindow : null];
+            }
+        }
+
+        $stored = (string) $this->configModel->get(ProviderRegistry::KEY_PREFIX . $profileId, '');
+        $keys = array_filter([$stored, $registry->resolveKey($profile['provider'], '')], static fn (string $key): bool => $key !== '');
+        $clean = static fn (string $text): string => mb_substr(
+            str_replace($keys, '[redacted]', UntrustedText::forDisplay($text, 10_000)), 0, self::MAX_TEXT, 'UTF-8');
+        return [
+            'source' => $builtIn ? 'built_in_list' : 'provider',
+            'models' => array_map(static fn (array $m): array => ['id' => $clean($m[0]), 'name' => $clean($m[1]), 'context_window' => $m[2]], $found),
+        ];
+    }
+
+    /**
+     * The names in Ollama's GET /api/tags, or [] on any failure. Not php-agents' models(), which
+     * sends one more request per installed model and so has no overall time limit.
+     *
+     * @return list<string>
+     * @throws UnsafeUrlException
+     */
+    private function ollamaTags(array $profile): array
+    {
+        $base = (new ProviderRegistry($this->container))->effectiveBaseUrl(ProviderRegistry::PROVIDER_OLLAMA, $profile['base_url']);
+        // SSRF guard: refused hosts throw here, before any request.
+        $client = $this->httpClient($base);
+        $limits = new RequestLimits(idleTimeout: 20.0, maxDuration: 20.0, maxResponseBytes: self::MAX_MODELS_BYTES);
+        try {
+            $data = $client->request('GET', preg_replace('#/v1/?$#', '', rtrim($base, '/')) . '/api/tags', $limits->apply([]))->toArray();
+        } catch (\Throwable) {
+            return [];
+        }
+        $models = is_array($data['models'] ?? null) ? $data['models'] : [];
+        return array_values(array_filter(
+            array_map(static fn ($m) => is_array($m) ? $m['name'] ?? null : null, $models),
+            static fn ($name): bool => is_string($name) && $name !== '',
+        ));
+    }
+
+    /** A client for $baseUrl, checked and pinned by the SSRF guard (a test seam). */
+    protected function httpClient(string $baseUrl): HttpClientInterface
+    {
+        return UrlGuard::fromConfig($this->configModel)->httpClient($baseUrl);
     }
 
     // ── live discovery (seam; production HTTP added in Task 3) ───────────────────
