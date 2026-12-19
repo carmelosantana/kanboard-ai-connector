@@ -164,6 +164,26 @@ Each profile row on the Settings page has a **Test Connection** button
 reports success/failure inline, without leaving the page. It's wired via the
 external, CSP-safe `Assets/js/ai-connector.js` — no inline `<script>` blocks.
 
+## MCP tools
+
+With McpServer 0.7.0 or later, agents signed in as an app admin get three tools on `/mcp/admin`:
+
+| Tool | Actions | Notes |
+|---|---|---|
+| `aiconnector_profiles` | `list`, `routing` | Reads the setup. Read-only tokens may call it. |
+| `aiconnector_check` | `models`, `test` | Contacts the provider. `test` is a real AI request: it counts against the caller's hourly AI limit and stops after 45 seconds. |
+| `aiconnector_manage` | `create`, `update`, `set_default`, `assign_model` | `set_default` and `assign_model` refuse a profile that has no key. |
+
+- No tool accepts or returns an API key. `create` returns the settings page where a person enters it.
+- No tool accepts a server address. `create` can reuse the address of an existing profile of the
+  same provider with `server_from`. It refuses when the new profile would send the server's
+  environment key to an address that uses its own stored key.
+- Deleting profiles, network rules, AI limits, feature locks and "Available to users" stay on the
+  settings page.
+- Model names come from the provider. Treat them as untrusted text.
+
+Without McpServer, nothing changes.
+
 ## The `ProviderRegistry` API (for plugin authors)
 
 Other plugins consume AiConnector by instantiating `ProviderRegistry`
@@ -515,13 +535,17 @@ $budget = $catalog->getInputBudget($profileId, 2048);      // custom output rese
 ```
 
 - `$profileId` is optional everywhere; `null` uses the default profile.
-- **All three methods are non-throwing.** An unknown/missing profile, an
+- **These three methods are non-throwing.** An unknown/missing profile, an
   unreachable Ollama, or an unknown model id falls back to a conservative value.
 - **Context resolution:** for Ollama profiles a live `/api/show` lookup runs and
   is cached for 24h; all providers fall back to a curated table
   (`ModelContextTable`, `LAST_VERIFIED` dated) and finally a 8192 default.
 - **Token counting** is heuristic (no network, no tiktoken dependency): ~4
   chars/token (3.5 for Anthropic).
+
+- **`listModels($profileId)`** (v1.11.0+) asks the provider which models it offers and returns
+  `{source, models: [{id, name, context_window}]}`. It sends a live request, so call it only when a
+  person or an agent asks. It throws `UnsafeUrlException` when the network rules refuse the server.
 
 Typical "fit the prompt" loop:
 
