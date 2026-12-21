@@ -111,6 +111,7 @@ class CachingHttpClient implements HttpClientInterface, LoggerAwareInterface, Re
     private const HEURISTIC_FRESHNESS_FRACTION = 0.1;
 
     private array $defaultOptions = self::OPTIONS_DEFAULTS;
+    private array $configuredOptions = [];
     private bool $isInnerRequest = false;
     private ?LoggerInterface $logger = null;
 
@@ -135,6 +136,7 @@ class CachingHttpClient implements HttpClientInterface, LoggerAwareInterface, Re
 
         if ($defaultOptions) {
             [, $this->defaultOptions] = self::prepareRequest(null, null, $defaultOptions, $this->defaultOptions);
+            $this->configuredOptions = self::mergeDefaultOptions($defaultOptions, [], true);
         }
     }
 
@@ -149,7 +151,23 @@ class CachingHttpClient implements HttpClientInterface, LoggerAwareInterface, Re
             return $this->client->request($method, $url, $options);
         }
 
+        $givenOptions = $options;
         [$url, $options] = self::prepareRequest($method, $url, $options, $this->defaultOptions);
+
+        // Credentials removed by the request must not be added back by the decorated client
+        foreach (['auth_basic', 'auth_bearer'] as $name) {
+            if (\array_key_exists($name, $givenOptions) && !$givenOptions[$name]) {
+                $options[$name] = null;
+            }
+        }
+
+        // Pass only the options given to this decorator and the ones it needs, so that the decorated client applies its default options to the others
+        $options = array_intersect_key($options, $givenOptions + $this->configuredOptions + ['headers' => true, 'normalized_headers' => true, 'body' => true]);
+
+        if (!isset($this->configuredOptions['normalized_headers']['accept']) && !isset(self::normalizeHeaders($givenOptions['headers'] ?? [])['accept'])) {
+            unset($options['normalized_headers']['accept']);
+            $options['headers'] = array_merge([], ...array_values($options['normalized_headers']));
+        }
 
         $url = implode('', $url);
         $fullUrlTag = self::hash($url);
@@ -208,9 +226,13 @@ class CachingHttpClient implements HttpClientInterface, LoggerAwareInterface, Re
 
         $credentials = array_filter(array_intersect_key($options, self::CREDENTIAL_OPTIONS));
         $influencingHeaders = $isQuery ? self::RESPONSE_INFLUENCING_HEADERS + ['content-type' => true] : self::RESPONSE_INFLUENCING_HEADERS;
-        $requestHash = self::hash($method.$url.($isQuery ? \strlen($options['body'])."\0".$options['body'] : '').serialize(array_intersect_key($options['normalized_headers'], $influencingHeaders) + $credentials));
+        // a redirect that isn't followed is not the response that other requests to the same URL expect, and vice versa
+        $redirects = 0 < ($options['max_redirects'] ?? 1) ? [] : ['max_redirects' => 0];
+        $requestHash = self::hash($method.$url.($isQuery ? \strlen($options['body'])."\0".$options['body'] : '').serialize(array_intersect_key($options['normalized_headers'], $influencingHeaders) + $credentials + $redirects));
         $varyKey = "vary_{$requestHash}";
-        $varyFields = $this->cache->get($varyKey, static fn ($item, &$save): array => ($save = false) ?: [], 0);
+        $varyFields = $this->cache->get($varyKey, static fn ($item, &$save): ?array => ($save = false) ?: null, 0);
+        $hasVaryFields = null !== $varyFields;
+        $varyFields ??= [];
 
         $metadataKey = self::getMetadataKey($requestHash, $options['normalized_headers'], $varyFields);
         $cachedData = $this->cache->get($metadataKey, static fn ($item, &$save): array => ($save = false) ?: [], 0);
@@ -264,6 +286,7 @@ class CachingHttpClient implements HttpClientInterface, LoggerAwareInterface, Re
             $requestHash,
             $varyKey,
             $varyFields,
+            $hasVaryFields,
             &$metadataKey,
             $cachedData,
             &$freshness,
@@ -283,6 +306,8 @@ class CachingHttpClient implements HttpClientInterface, LoggerAwareInterface, Re
             static $extraTags = [];
             static $pendingChunks = [];
             static $accumulatedContent = '';
+            static $redirectsMaxAge = null;
+            static $buffer = '';
 
             if (null !== $chunk->getError() || $chunk->isTimeout()) {
                 null !== $attemptTag && $this->cache->invalidateTags([$attemptTag]);
@@ -315,12 +340,12 @@ class CachingHttpClient implements HttpClientInterface, LoggerAwareInterface, Re
                 return;
             }
 
-            $headers = $context->getHeaders();
-
             if ($chunk->isFirst()) {
                 $statusCode = $context->getStatusCode();
+                $headers = $context->getHeaders();
 
                 $attemptTag = self::generateChunkKey();
+                $redirectsMaxAge = $this->determineRedirectsMaxAge($context, $options, $requestTime);
 
                 if (304 === $statusCode && null !== $freshness) {
                     $shouldUpdateCachedMetadata = ($sentCacheValidator || $hasClientConditionalValidator) && self::notModifiedResponseMatchesCachedResponse($headers, $cachedData);
@@ -335,7 +360,8 @@ class CachingHttpClient implements HttpClientInterface, LoggerAwareInterface, Re
 
                     $responseTime = time();
                     $correctedInitialAge = self::getCorrectedInitialAge($headers, $requestTime, $responseTime);
-                    $updatedHeaders = self::filterStorableHeaders(array_merge($cachedData['headers'], $headers), self::getExcludedHeaders($headers));
+                    // RFC 9111 Section 3.2: the Content-Length of the stored response must not be updated
+                    $updatedHeaders = self::filterStorableHeaders(array_merge($cachedData['headers'], array_diff_key($headers, ['content-length' => true])), self::getExcludedHeaders($headers));
                     // The entry is shared between requests, so the tags it already carries must
                     // survive: a revalidating request can only add to them. Tags coming from the
                     // response cannot be re-resolved here anyway, a 304 carries no body.
@@ -357,10 +383,12 @@ class CachingHttpClient implements HttpClientInterface, LoggerAwareInterface, Re
                     ]);
 
                     $updatedCacheControl = self::parseCacheControlHeader($updatedCachedData['headers']['cache-control'] ?? []);
-                    $updatedCachedData['expires_at'] = self::calculateExpiresAt($revalidationPolicy?->getTtl() ?? $this->determineMaxAge($updatedCachedData['headers'], $updatedCacheControl, $correctedInitialAge, $requestTime, $responseTime));
+                    $maxAge = $this->determineMaxAge($updatedCachedData['headers'], $updatedCacheControl, $correctedInitialAge, $requestTime, $responseTime);
+                    $updatedCachedData['expires_at'] = self::calculateExpiresAt($revalidationPolicy?->getTtl() ?? (null === $redirectsMaxAge || null === $maxAge ? $maxAge : min($maxAge, $redirectsMaxAge)));
 
                     $newVaryFields = $this->parseVaryFields($updatedCachedData['headers']['vary'] ?? []);
-                    $updatedMetadataIsCacheable = !\in_array('*', $newVaryFields, true)
+                    $updatedMetadataIsCacheable = 0 !== $redirectsMaxAge
+                        && !\in_array('*', $newVaryFields, true)
                         && $varyFields === $newVaryFields
                         && $this->isServerResponseCacheable($cachedData['status_code'], $options, $updatedCachedData['headers'], $updatedCacheControl);
 
@@ -371,6 +399,13 @@ class CachingHttpClient implements HttpClientInterface, LoggerAwareInterface, Re
                             $item->expiresAt($expiresAt)->tag([$fullUrlTag, $metadataKey, ...$tagsForRevalidation]);
 
                             return $updatedCachedData;
+                        }, \INF);
+
+                        // the metadata can't be found without the vary fields, so they must not expire before it
+                        $this->cache->get($varyKey, static function (ItemInterface $item) use ($newVaryFields, $expiresAt, $fullUrlTag): array {
+                            $item->expiresAt($expiresAt)->tag([$fullUrlTag]);
+
+                            return $newVaryFields;
                         }, \INF);
                     }
 
@@ -424,7 +459,7 @@ class CachingHttpClient implements HttpClientInterface, LoggerAwareInterface, Re
                 }
 
                 // a forced TTL stores the response whatever its directives say
-                if (null === $cachePolicy?->getTtl() && !$this->isServerResponseCacheable($statusCode, $options, $headers, $cacheControl)) {
+                if (null === $cachePolicy?->getTtl() && (0 === $redirectsMaxAge || !$this->isServerResponseCacheable($statusCode, $options, $headers, $cacheControl))) {
                     $context->passthru();
 
                     yield $chunk;
@@ -446,7 +481,8 @@ class CachingHttpClient implements HttpClientInterface, LoggerAwareInterface, Re
                 sort($newVaryFields);
 
                 if ($varyFields !== $newVaryFields) {
-                    $this->cache->invalidateTags([$fullUrlTag]);
+                    // when no vary fields were stored for this request, there is nothing to replace, and the tag would evict the other variants of the URL
+                    $hasVaryFields && $this->cache->invalidateTags([$fullUrlTag]);
 
                     $metadataKey = self::getMetadataKey($requestHash, $options['normalized_headers'], $newVaryFields);
                 }
@@ -475,6 +511,9 @@ class CachingHttpClient implements HttpClientInterface, LoggerAwareInterface, Re
                 }
 
                 $firstChunkKey = $chunkKey = self::generateChunkKey();
+                $buffer = '';
+                $pendingChunks = [];
+                $accumulatedContent = '';
 
                 yield $chunk;
 
@@ -489,6 +528,8 @@ class CachingHttpClient implements HttpClientInterface, LoggerAwareInterface, Re
             }
 
             if ($chunk->isLast()) {
+                $headers = $context->getHeaders();
+
                 // The last chunk comes before the full body when the response is canceled or destructed, or when the decorated client cancels it, unless there is no body
                 $canceled = $context->getInfo('canceled') || $context->getResponse()->getInfo('canceled');
 
@@ -500,8 +541,10 @@ class CachingHttpClient implements HttpClientInterface, LoggerAwareInterface, Re
                     return;
                 }
 
+                $buffer .= $chunk->getContent();
+
                 if (null !== $tagsFromResponseResolver) {
-                    $accumulatedContent .= $chunk->getContent();
+                    $accumulatedContent .= $buffer;
                     $extraTags = self::mergeCacheTags(
                         $extraTags,
 
@@ -522,18 +565,19 @@ class CachingHttpClient implements HttpClientInterface, LoggerAwareInterface, Re
                     }
                 }
 
-                $this->cache->get($chunkKey, static function (ItemInterface $item) use ($expiresAt, $fullUrlTag, $metadataKey, $chunk, $attemptTag, $extraTags): array {
+                $this->cache->get($chunkKey, static function (ItemInterface $item) use ($expiresAt, $fullUrlTag, $metadataKey, $buffer, $attemptTag, $extraTags): array {
                     $item->tag([$fullUrlTag, $metadataKey, $attemptTag, ...$extraTags])->expiresAt($expiresAt);
 
                     return [
-                        'content' => $chunk->getContent(),
+                        'content' => $buffer,
                         'next_chunk' => null,
                     ];
                 }, \INF);
 
                 $responseTime = time();
                 $correctedInitialAge = self::getCorrectedInitialAge($headers, $requestTime, $responseTime);
-                $maxAge = $cachePolicy?->getTtl() ?? $this->determineMaxAge($headers, self::parseCacheControlHeader($headers['cache-control'] ?? []), $correctedInitialAge, $requestTime, $responseTime);
+                $maxAge = $this->determineMaxAge($headers, self::parseCacheControlHeader($headers['cache-control'] ?? []), $correctedInitialAge, $requestTime, $responseTime);
+                $maxAge = $cachePolicy?->getTtl() ?? (null === $redirectsMaxAge || null === $maxAge ? $maxAge : min($maxAge, $redirectsMaxAge));
                 $this->cache->get($metadataKey, static function (ItemInterface $item) use ($context, $headers, $maxAge, $expiresAt, $fullUrlTag, $metadataKey, $attemptTag, $firstChunkKey, $responseTime, $correctedInitialAge, $extraTags): array {
                     $item->tag([$fullUrlTag, $metadataKey, $attemptTag, ...$extraTags])->expiresAt($expiresAt);
 
@@ -553,29 +597,38 @@ class CachingHttpClient implements HttpClientInterface, LoggerAwareInterface, Re
                 return;
             }
 
+            // the number of cache items must not depend on how the server chunks the body
+            $buffer .= $chunk->getContent();
+
+            if (\strlen($buffer) < self::$CHUNK_SIZE) {
+                yield $chunk;
+
+                return;
+            }
+
             $nextChunkKey = self::generateChunkKey();
             if (null !== $tagsFromResponseResolver) {
                 // chunk contents are sliced back out of $accumulatedContent at flush
                 // time, so the body is only held once in memory
-                $content = $chunk->getContent();
                 $pendingChunks[] = [
                     'key' => $chunkKey,
                     'offset' => \strlen($accumulatedContent),
-                    'length' => \strlen($content),
+                    'length' => \strlen($buffer),
                     'next_chunk' => $nextChunkKey,
                 ];
-                $accumulatedContent .= $content;
+                $accumulatedContent .= $buffer;
             } else {
-                $this->cache->get($chunkKey, static function (ItemInterface $item) use ($expiresAt, $fullUrlTag, $metadataKey, $attemptTag, $chunk, $nextChunkKey, $extraTags): array {
+                $this->cache->get($chunkKey, static function (ItemInterface $item) use ($expiresAt, $fullUrlTag, $metadataKey, $attemptTag, $buffer, $nextChunkKey, $extraTags): array {
                     $item->tag([$fullUrlTag, $metadataKey, $attemptTag, ...$extraTags])->expiresAt($expiresAt);
 
                     return [
-                        'content' => $chunk->getContent(),
+                        'content' => $buffer,
                         'next_chunk' => $nextChunkKey,
                     ];
                 }, \INF);
             }
             $chunkKey = $nextChunkKey;
+            $buffer = '';
 
             yield $chunk;
         };
@@ -602,6 +655,8 @@ class CachingHttpClient implements HttpClientInterface, LoggerAwareInterface, Re
         }
 
         $clone->defaultOptions = self::mergeDefaultOptions($defaultOptions, $this->defaultOptions, true);
+        $clone->configuredOptions = self::mergeDefaultOptions($defaultOptions, $this->configuredOptions, true);
+        $clone->defaultOptions['query'] = self::mergeDefaultQuery($clone->defaultOptions['query'], $this->defaultOptions['query'] ?? []);
 
         // Requests are forwarded with the body computed from the "json" option, so the decorated client must not get it
         unset($options['json']);
@@ -733,7 +788,7 @@ class CachingHttpClient implements HttpClientInterface, LoggerAwareInterface, Re
      * Parse the Cache-Control header and return an array of directive names as keys
      * and their values as values, or true if the directive has no value.
      *
-     * @param array<string, string|string[]> $header The Cache-Control header as an array of strings
+     * @param string[] $header The Cache-Control header as an array of strings
      *
      * @return array<string, string|true> The parsed Cache-Control directives
      */
@@ -1035,6 +1090,56 @@ class CachingHttpClient implements HttpClientInterface, LoggerAwareInterface, Re
         }
 
         return null;
+    }
+
+    /**
+     * Determines for how long the redirects that led to the response can be skipped by reusing it.
+     *
+     * The response is stored for the requested URL, so it must not be reused for longer than the redirects themselves.
+     * Temporary ones can point to another URL on the next request.
+     *
+     * @return int|null The number of seconds, 0 when the redirects must be followed each time, or null when they don't set any limit
+     */
+    private function determineRedirectsMaxAge(AsyncContext $context, array $options, int $requestTime): ?int
+    {
+        $redirects = [];
+
+        foreach ([...$context->getInfo('previous_info') ?? [], $context->getInfo()] as $info) {
+            foreach ($info['response_headers'] ?? [] as $header) {
+                if (preg_match('#^HTTP/\d+(?:\.\d+)? (\d{3})(?: |$)#', $header, $m)) {
+                    $redirects[] = [(int) $m[1], []];
+                } elseif ($redirects && str_contains($header, ':')) {
+                    [$name, $value] = explode(':', $header, 2);
+                    $redirects[array_key_last($redirects)][1][strtolower($name)][] = ltrim($value);
+                }
+            }
+        }
+
+        // the last one is the response itself
+        array_pop($redirects);
+        $redirectsMaxAge = null;
+
+        foreach ($redirects as [$statusCode, $headers]) {
+            if (!\in_array($statusCode, [301, 302, 303, 307, 308], true)) {
+                continue;
+            }
+
+            $cacheControl = self::parseCacheControlHeader($headers['cache-control'] ?? []);
+
+            if (!\in_array($statusCode, [301, 308], true) || isset($cacheControl['no-cache']) || !$this->isServerResponseCacheable($statusCode, $options, $headers, $cacheControl)) {
+                return 0;
+            }
+
+            // these redirects are permanent, so only an explicit lifetime limits them
+            unset($headers['last-modified']);
+            $maxAge = $this->determineMaxAge($headers, $cacheControl, self::getCorrectedInitialAge($headers, $requestTime, time()), $requestTime, time());
+
+            if (null !== $maxAge) {
+                $redirectsMaxAge = min($maxAge, $redirectsMaxAge ?? $maxAge);
+            }
+        }
+
+        return $redirectsMaxAge;
     }
 
     /**
@@ -1358,18 +1463,26 @@ class CachingHttpClient implements HttpClientInterface, LoggerAwareInterface, Re
         }
 
         $body = [];
+        $buffer = '';
         $chunk = $cachedData;
 
         try {
             while (null !== $chunk['next_chunk']) {
                 $chunk = $cache->get($chunk['next_chunk'], $callback, $beta);
+                $buffer .= $chunk['content'];
 
-                if ('' !== $chunk['content']) {
-                    $body[] = $chunk['content'];
+                // entries stored by previous versions can have one item per received chunk
+                if (\strlen($buffer) >= self::$CHUNK_SIZE) {
+                    $body[] = $buffer;
+                    $buffer = '';
                 }
             }
         } catch (ChunkCacheItemNotFoundException) {
             return null;
+        }
+
+        if ('' !== $buffer) {
+            $body[] = $buffer;
         }
 
         return $body;
