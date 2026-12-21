@@ -7,6 +7,8 @@ namespace CarmeloSantana\PHPAgents\Mcp\Server;
 final readonly class Server
 {
     public const string UNKNOWN_TOOL = 'unknown tool';
+    /** How long a client may reuse a discover result; the versions and capabilities change only on deploy. */
+    private const int DISCOVER_TTL_MS = 300_000;
 
     public function __construct(
         private ToolRegistry $registry,
@@ -67,19 +69,39 @@ final readonly class Server
             'initialize' => $this->result($id, [
                 'protocolVersion' => Protocol::negotiate(((array) $params)['protocolVersion'] ?? null),
             ] + $this->metadata()),
+            // The 2026-07-28 DiscoverResult. serverInfo also stays at the top level, where earlier builds put it.
             'server/discover' => $this->result($id, [
+                'resultType' => 'complete',
                 'supportedVersions' => Protocol::VERSIONS,
-            ] + $this->metadata()),
-            'ping' => $this->result($id, new \stdClass()),
-            'tools/list' => $this->result($id, [
-                'tools' => array_map(
-                    static fn (Tool $tool): array => $tool->definition(),
-                    $this->registry->forProfile($ctx->profile)->list(),
-                ),
+            ] + $this->metadata() + [
+                'ttlMs' => self::DISCOVER_TTL_MS,
+                'cacheScope' => 'private',
+                '_meta' => ['io.modelcontextprotocol/serverInfo' => $this->metadata()['serverInfo']],
             ]),
+            'ping' => $this->result($id, new \stdClass()),
+            'tools/list' => $this->result($id, $this->listTools((array) $params, $ctx)),
             'tools/call' => $this->callTool($id, $params, $ctx),
             default => $this->error($id, -32601, 'Method not found'),
         };
+    }
+
+    /**
+     * @param array<array-key, mixed> $params
+     * @return array<string, mixed>
+     */
+    private function listTools(array $params, CallContext $ctx): array
+    {
+        $tools = array_map(
+            static fn (Tool $tool): array => $tool->definition(),
+            $this->registry->forProfile($ctx->profile)->list(),
+        );
+        $meta = (array) ($params['_meta'] ?? []);
+        $version = $meta['io.modelcontextprotocol/protocolVersion'] ?? $ctx->transportVersion;
+        if ($version !== '2026-07-28') {
+            return ['tools' => $tools];
+        }
+
+        return ['resultType' => 'complete', 'tools' => $tools, 'ttlMs' => 0, 'cacheScope' => 'private'];
     }
 
     /** @return array<string, mixed> */
